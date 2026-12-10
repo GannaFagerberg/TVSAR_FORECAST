@@ -45,7 +45,8 @@ export FindActiveLagsMultiSAR,
        arma_reparam!,
        arma_reparam,
        MultiSARMAtoReg_cached!,
-       MultiSARMAtoReg_cached
+       MultiSARMAtoReg_cached,
+       clamp_st
 
 include("build_AR_presample.jl")
        build_presample_workspace,
@@ -134,7 +135,8 @@ include("ForecastFunction.jl")
 export true_f,
        PredLocalMultiSAR_SV_gr,
        PredLocalMultiSMA_gr,
-       PredLocalMultiSARMA_gr
+       PredLocalMultiSARMA_gr,
+       PredLocalMultiSAR_EKF_gr
 
 include("PlottingFunctions.jl")
 export summarize_and_plot_t,
@@ -144,10 +146,11 @@ export summarize_and_plot_t,
        summarize_and_plot,
        plot_years, overlay_years
 
-
 include("FisherFunctions.jl")
 export  FisherInfo_full_global_gaussian,  FisherInfo_full_local_gaussian, FisherInfo_full_initial_gaussian
 export  prior_t0_gaussian
+
+
        
 include("SVDSP_update.jl")
 export UpdateErrorVolatility_DSP,
@@ -155,4 +158,16 @@ export UpdateErrorVolatility_DSP,
        UpdateH_sv,
        update_dsp_sv_h,
        Updateξ_sv
+
+
+include("SVDSP_update_grouped.jl")
+export GroupedSVDSPWorkspace,
+       UpdateErrorVolatility_DSP_grouped
+
+include("MeasurementNoiseStudentT.jl")
+
+
+
 end # module TVSAR_FORECAST
+
+

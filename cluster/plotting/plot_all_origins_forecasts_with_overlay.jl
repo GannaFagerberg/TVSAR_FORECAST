@@ -9,15 +9,8 @@ using Dates
 # SETTINGS
 # ============================================================
 
-save_dir =
-    raw"C:\Users\Anna Fagerberg\JuliaPackages\TVSAR_FORECAST\cluster\results"
-
-default(
-    background_color = :white,
-    background_color_subplot = :white,
-    framestyle = :axes,
-    grid = false
-)
+save_dir =raw"C:\Users\Anna Fagerberg\JuliaPackages\TVSAR_FORECAST\cluster\results"
+default(background_color = :white,background_color_subplot = :white,framestyle = :axes,grid = false)
 
 # ------------------------------------------------------------
 # Models to compare
@@ -28,23 +21,23 @@ default(
 model_specs = [
     (
         results_dir =
-            raw"C:\Users\Anna Fagerberg\Documents\AUS_ELEC_SAR_DSP_STATIC_MODEL_SELECTION_double",
+            raw"C:\Users\Anna Fagerberg\Desktop\results\AUS_ELEC_SAR_DSP_STATIC_MODEL_SELECTION_double",
         label = "Double-seasonal TV-SAR",
         color = "#780000"
     ),
 
     (
         results_dir =
-            raw"C:\Users\Anna Fagerberg\Documents\AUS_ELEC_SAR_DSP_STATIC_MODEL_SELECTION_single",
+            raw"C:\Users\Anna Fagerberg\Desktop\results\AUS_ELEC_SAR_DSP_STATIC_MODEL_SELECTION_single",
         label = "Single-seasonal TV-SAR",
         color = "#6C8EBF"
     ),
 
     # Example:
-   
+
     (
         results_dir =
-            raw"C:\Users\Anna Fagerberg\Documents\AUS_ELEC_SAR_DSP_STATIC_MODEL_SELECTION_double_large",
+            raw"C:\Users\Anna Fagerberg\Desktop\results\AUS_ELEC_SAR_DSP_STATIC_MODEL_SELECTION_double_large",
         label = "Double-seasonal TV-SAR (larger)",
         color = "#3A7D44"
     )
@@ -60,11 +53,7 @@ col_true = "#c0a34d"
 
 function load_model_info(spec)
 
-    summary_file =
-        joinpath(
-            spec.results_dir,
-            "model_summary.csv"
-        )
+    summary_file = joinpath(spec.results_dir,"model_summary.csv")
 
     @assert isfile(summary_file) """
     model_summary.csv not found:
@@ -72,62 +61,27 @@ function load_model_info(spec)
     $summary_file
     """
 
-    summary =
-        CSV.read(
-            summary_file,
-            DataFrame
-        )
+    summary =CSV.read(summary_file,DataFrame)
+    best_idx =argmax(summary.mean_LPS)
 
-    best_idx =
-        argmax(
-            summary.mean_LPS
-        )
-
-    best_model =
-        summary.model[best_idx]
-
-    combined =
-        JLD2.load(
-            joinpath(
-                spec.results_dir,
-                "combined_results.jld2"
-            )
-        )
-
-    results =
-        combined["models"][best_model]
-
-    completed_origins =
-        Int.(
-            results["completed_origins"]
-        )
+    best_model =summary.model[best_idx]
+    combined =JLD2.load(joinpath(spec.results_dir,"combined_results.jld2"))
+    results =combined["models"][best_model]
+    completed_origins =Int.(results["completed_origins"])
 
     println(
         spec.label,
         ": best model = ",
         best_model,
         ", mean LPS = ",
-        round(
-            summary.mean_LPS[best_idx],
-            digits = 4
-        )
+        round(summary.mean_LPS[best_idx],digits = 4)
     )
-
     return (
-        results_dir =
-            spec.results_dir,
-
-        label =
-            spec.label,
-
-        color =
-            spec.color,
-
-        best_model =
-            best_model,
-
-        completed_origins =
-            completed_origins
+        results_dir =spec.results_dir,
+        label =spec.label,
+        color =spec.color,
+        best_model =best_model,
+        completed_origins =completed_origins
     )
 end
 
@@ -137,29 +91,14 @@ end
 # Load one forecast origin and compute predictive summaries
 # ============================================================
 
-function load_origin_forecast(
-    model,
-    origin_id;
-    alpha = 0.05
-)
-
-    file =
-        joinpath(
-            model.results_dir,
-            model.best_model,
-            "origin_" *
-            lpad(string(origin_id), 4, '0') *
-            ".jld2"
-        )
-
+function load_origin_forecast(model,origin_id;alpha = 0.05)
+    file =joinpath(model.results_dir,model.best_model,"origin_" *lpad(string(origin_id), 4, '0') *".jld2")
     @assert isfile(file) """
     Forecast file not found:
 
     $file
     """
-
-    d =
-        JLD2.load(file)
+    d =JLD2.load(file)
 
     @assert haskey(d, "yPred") """
     No yPred stored in:
@@ -169,103 +108,41 @@ function load_origin_forecast(
     Predictive draws must have been saved.
     """
 
-    yPred_model =
-        d["yPred"]
-
-    y_test_raw =
-        d["y_test_raw"]
-
-    timestamp_test =
-        d["timestamp_test"]
-
-    center_value =
-        d["center_value"]
-
-    scale_factor =
-        d["scale_factor"]
-
-    log_transform =
-        d["log_transform"]
-
-
+    yPred_model =d["yPred"]
+    y_test_raw =d["y_test_raw"]
+    timestamp_test =d["timestamp_test"]
+    center_value =d["center_value"]
+    scale_factor =d["scale_factor"]
+    log_transform =d["log_transform"]
     # --------------------------------------------------------
     # Back-transform all predictive draws
     # --------------------------------------------------------
-
-    zPred =
-        (yPred_model .+ center_value) .*
-        scale_factor
-
-    yPred_raw =
-        log_transform ?
-        exp.(zPred) :
-        zPred
-
-
+    zPred =(yPred_model .+ center_value) .*scale_factor
+    yPred_raw =log_transform ? exp.(zPred) : zPred
     # --------------------------------------------------------
     # Predictive median and interval
     # --------------------------------------------------------
 
-    H =
-        size(yPred_raw, 1)
-
-    medianPred =
-        Vector{Float64}(undef, H)
-
-    lowerPred =
-        Vector{Float64}(undef, H)
-
-    upperPred =
-        Vector{Float64}(undef, H)
-
-    qlo =
-        alpha / 2
-
-    qhi =
-        1 - alpha / 2
-
+    H = size(yPred_raw, 1)
+    medianPred = Vector{Float64}(undef, H)
+    lowerPred = Vector{Float64}(undef, H)
+    upperPred = Vector{Float64}(undef, H)
+    qlo = alpha / 2
+    qhi = 1 - alpha / 2
 
     for h in 1:H
-
-        samples =
-            view(
-                yPred_raw,
-                h,
-                :
-            )
-
-        medianPred[h] =
-            median(samples)
-
-        lowerPred[h] =
-            quantile(
-                samples,
-                qlo
-            )
-
-        upperPred[h] =
-            quantile(
-                samples,
-                qhi
-            )
+        samples = view(yPred_raw,h,:)
+        medianPred[h] = median(samples)
+        lowerPred[h] = quantile(samples,qlo)
+        upperPred[h] = quantile(samples,qhi)
     end
 
-
     return (
-        timestamp =
-            timestamp_test,
-
-        truth =
-            y_test_raw,
-
-        median =
-            medianPred,
-
-        lower =
-            lowerPred,
-
-        upper =
-            upperPred
+        timestamp =timestamp_test,
+        truth =y_test_raw,
+        median = medianPred,
+        lower = lowerPred,
+        upper = upperPred
     )
 end
 
@@ -274,13 +151,9 @@ end
 # LOAD ALL MODEL DEFINITIONS
 # ============================================================
 
-models =
-    load_model_info.(
-        model_specs
-    )
+models =load_model_info.(model_specs)
 
-nModels =
-    length(models)
+nModels =length(models)
 
 println()
 println("Number of model classes: ", nModels)

@@ -207,6 +207,9 @@ end
 
 
 ### Full initial Fisher information: Gaussian TVSAR
+using LinearAlgebra
+
+### Full initial Fisher information: Gaussian TVSAR
 function FisherInfo_full_initial_gaussian(
     μ,
     X,
@@ -218,11 +221,26 @@ function FisherInfo_full_initial_gaussian(
     negative_signs::Bool = true
 )
 
+    # ----------------------------------------------------------
+    # Validate inputs
+    # ----------------------------------------------------------
+
+    @assert isfinite(σ²) && σ² > 0 "σ² must be finite and positive."
+    @assert size(X, 1) > 0 "X must contain observations."
+
     Tμ = eltype(μ)
     p  = length(μ)
 
     nobs      = size(X, 1)
     nregterms = size(X, 2)
+
+    @assert 1 <= startcol <= p + 1 "Invalid startcol."
+
+    if INTERCEPT
+        @assert startcol >= 2 "Invalid startcol with intercept."
+    else
+        @assert startcol == 1 "startcol must be 1 without intercept."
+    end
 
     # ----------------------------------------------------------
     # State components entering SAR transformation
@@ -243,9 +261,8 @@ function FisherInfo_full_initial_gaussian(
 
     nsar_state = length(θ_work)
 
-
     # ----------------------------------------------------------
-    # Allocate buffers with the EXACT required dimensions
+    # Allocate buffers
     # ----------------------------------------------------------
 
     # Expanded SAR coefficients
@@ -253,16 +270,15 @@ function FisherInfo_full_initial_gaussian(
 
     # Jacobian of expanded SAR coefficients wrt latent SAR states
     #
-    #     Jg = ∂ reg_terms / ∂ θ_work'
+    # Jg = ∂ reg_terms / ∂ θ_work'
     #
     Jg = zeros(Tμ, nregterms, nsar_state)
 
     # Jacobian of observation means wrt complete state μ
     #
-    #     C̄[i,:] = ∂η_i / ∂μ
+    # C̄[i,:] = ∂η_i / ∂μ
     #
     C̄ = zeros(Tμ, nobs, p)
-
 
     # ----------------------------------------------------------
     # Transform latent SAR states to expanded AR coefficients
@@ -276,7 +292,6 @@ function FisherInfo_full_initial_gaussian(
         negative_signs = negative_signs
     )
 
-
     # ----------------------------------------------------------
     # Observation-specific regressors
     # ----------------------------------------------------------
@@ -285,17 +300,8 @@ function FisherInfo_full_initial_gaussian(
         @view(X[i, :]) for i in axes(X, 1)
     ]
 
-
     # ----------------------------------------------------------
     # Construct observation Jacobian
-    #
-    # Internally:
-    #
-    #     Jg = ∂ reg_terms / ∂ θ_work'
-    #
-    # followed by
-    #
-    #     C̄[i,:] = ∂η_i / ∂μ
     # ----------------------------------------------------------
 
     jacobian_C_fast!(
@@ -311,11 +317,12 @@ function FisherInfo_full_initial_gaussian(
         negative_signs = negative_signs
     )
 
+    @assert all(isfinite, C̄) "Non-finite observation Jacobian."
 
     # ----------------------------------------------------------
-    # Gaussian Fisher information
+    # Total Gaussian Fisher information
     #
-    #     FI = (1/σ²) C̄' C̄
+    # FI = (1/σ²) C̄' C̄
     # ----------------------------------------------------------
 
     FI = zeros(Tμ, p, p)
@@ -330,9 +337,12 @@ function FisherInfo_full_initial_gaussian(
         zero(Tμ)
     )
 
+    @assert all(isfinite, FI) "Non-finite Fisher information."
+
     return Symmetric(FI)
 end
 
+### Fisher-information-informed Gaussian initial state prior
 function prior_t0_gaussian(
     priorparam_μ,
     κ₀,
@@ -345,38 +355,53 @@ function prior_t0_gaussian(
     ztrans::AbstractString = "partials",
     negative_signs::Bool = true,
     ridge::Float64 = 1e-8,
-    FisherInfo_initial = FisherInfo_full_initial_gaussian
+    FisherInfo_initial = FisherInfo_full_initial_gaussian,
+    diagnostics::Bool = false
 )
+
+    # ----------------------------------------------------------
+    # Validate inputs
+    # ----------------------------------------------------------
+
+    @assert isfinite(κ₀) && κ₀ > 0 "κ₀ must be finite and positive."
+    @assert isfinite(σ²) && σ² > 0 "σ² must be finite and positive."
+    @assert isfinite(ridge) && ridge >= 0 "Invalid ridge."
+    @assert nparams > 0 "nparams must be positive."
+    @assert size(X, 1) > 0 "X must contain observations."
+    @assert 1 <= startcol <= nparams + 1 "Invalid startcol."
+
+    if INTERCEPT
+        @assert isfinite(priorparam_μ) "Invalid prior intercept mean."
+        @assert startcol >= 2 "Invalid startcol with intercept."
+    else
+        @assert startcol == 1 "startcol must be 1 without intercept."
+    end
+
+    nobs = size(X, 1)
 
     # ----------------------------------------------------------
     # Prior mean
     #
-    # Gaussian TVSAR:
+    # RW intercept:
+    #   μ₀ = [priorparam_μ, 0, ..., 0]
     #
-    #     y_t = η_t + ε_t
+    # LL intercept:
+    #   μ₀ = [priorparam_μ, 0, 0, ..., 0]
     #
-    # so the intercept is already on the observation scale.
-    #
-    # With latent SAR states equal to zero, the transformed
-    # AR coefficients are zero under the usual parametrization.
+    # No intercept:
+    #   μ₀ = [0, ..., 0]
     # ----------------------------------------------------------
+
+    μ₀ = zeros(Float64, nparams)
 
     if INTERCEPT
-
-        μ₀ = zeros(Float64, nparams)
         μ₀[1] = priorparam_μ
-
-    else
-
-        μ₀ = zeros(Float64, nparams)
-
     end
 
-
     # ----------------------------------------------------------
-    # Initial Fisher information
+    # Total initial Fisher information
     #
-    #     FI = (1/σ²) Σ_i J_i J_i'
+    # FI = (1/σ²) Σ_i C_i' C_i
     # ----------------------------------------------------------
 
     FI = FisherInfo_initial(
@@ -390,39 +415,107 @@ function prior_t0_gaussian(
         negative_signs = negative_signs
     )
 
-
     # ----------------------------------------------------------
     # Average Fisher information per observation
     #
-    #     FI_bar = FI / nobs
+    # FI_bar = FI / nobs
     # ----------------------------------------------------------
 
-    if FI isa AbstractVector
-        FI = Diagonal(FI ./ size(X, 1))
+    FI_bar = if FI isa AbstractVector
+        Matrix(Diagonal(FI ./ nobs))
     else
-        FI = Matrix(FI) ./ size(X, 1)
+        Matrix(FI) ./ nobs
     end
 
+    @assert size(FI_bar) == (nparams, nparams) (
+        "Fisher information dimension does not match state dimension."
+    )
+
+    @assert all(isfinite, FI_bar) (
+        "Non-finite average Fisher information."
+    )
 
     # ----------------------------------------------------------
-    # Optional numerical regularization
+    # Diagnostics before regularization
+    # ----------------------------------------------------------
+
+    if diagnostics
+
+        println("\nInitial Fisher information diagnostics")
+        println("--------------------------------------")
+
+        @show nobs
+        @show κ₀
+        @show nparams
+        @show μ₀
+        @show ridge
+
+        @show diag(FI_bar)
+        @show eigvals(Symmetric(FI_bar))
+        @show rank(FI_bar)
+        @show cond(FI_bar)
+
+    end
+
+    # ----------------------------------------------------------
+    # Numerical regularization
+    #
+    # FI_bar_reg = FI_bar + ridge * I
     # ----------------------------------------------------------
 
     if ridge > 0.0
-        @inbounds for k in axes(FI, 1)
-            FI[k, k] += ridge
+
+        @inbounds for k in axes(FI_bar, 1)
+            FI_bar[k, k] += ridge
         end
+
     end
 
     # ----------------------------------------------------------
-    # Fisher-based prior covariance
+    # Fisher-informed prior precision
     #
-    #     Σ₀ = (1/κ₀) FI_bar^{-1}
+    # Q₀ = κ₀ * FI_bar_reg
     # ----------------------------------------------------------
 
-    Σ₀ =
-        (1 / κ₀) .*
-        inv(Symmetric(FI))
+    Q₀ = Symmetric(κ₀ .* FI_bar)
 
-    return μ₀, Hermitian(Σ₀)
+    # ----------------------------------------------------------
+    # Cholesky factorization
+    #
+    # Q₀ = L₀ * L₀'
+    #
+    # Also verifies positive definiteness.
+    # ----------------------------------------------------------
+
+    F₀ = cholesky(Q₀; check = true)
+
+    # ----------------------------------------------------------
+    # Fisher-informed prior covariance
+    #
+    # Σ₀ = Q₀⁻¹
+    #
+    #    = (1/κ₀) * FI_bar_reg⁻¹
+    # ----------------------------------------------------------
+
+    Σ₀ = Hermitian(inv(F₀))
+
+    # ----------------------------------------------------------
+    # Prior covariance diagnostics
+    # ----------------------------------------------------------
+
+    if diagnostics
+
+        println("\nInitial prior covariance diagnostics")
+        println("------------------------------------")
+
+        @show eigvals(Q₀)
+        @show cond(Q₀)
+
+        @show diag(Σ₀)
+        @show sqrt.(diag(Σ₀))
+        @show eigvals(Σ₀)
+
+    end
+
+    return μ₀, Σ₀
 end

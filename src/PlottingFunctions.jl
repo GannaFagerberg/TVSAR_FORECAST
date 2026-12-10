@@ -121,7 +121,7 @@ function transform_theta(theta; ztrans="partials", negative_signs=true)
     for t in 1:nt
         for it in 1:niter
             x = @view theta[t, :, it]      # vector of length 3
-            ϕ, _ = arma_reparam(x; ztrans=ztrans, threshold = nothing, negative_signs=negative_signs )        # apply your function
+            ϕ, _ = arma_reparam(x; ztrans=ztrans, negative_signs=negative_signs )        # apply your function
             out[t, :, it] .= ϕ            # store transformed vector
         end
     end
@@ -184,7 +184,7 @@ function summarize_and_plot(
             xlim = xlim,
             title = prefix,
             titlefont = font(18),
-              legend = false
+            legend = false
         )
 
         plot!(1:T, lower_bound, label="", color=col_band, lw=1.5)
@@ -251,4 +251,5 @@ function overlay_years(df, years)
     return p
 end
 
+## Recover the Intercept
 

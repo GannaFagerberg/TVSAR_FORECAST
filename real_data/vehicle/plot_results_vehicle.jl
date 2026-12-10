@@ -41,9 +41,7 @@ T_group = size(SAR_res[1], 1)
 nPerGroup_fit = modelSettings.nPerGroup   # = 720
 
 # Data actually entering the model
-#timestamp_model = timestamp_train
 timestamp_model = timestamp_train
-
 
 # Put each posterior state at midpoint of its 30-day estimation block
 idx_group = [
@@ -60,35 +58,43 @@ time_ind = timestamp_train[idx_group]
 first_year = year(first(time_ind))
 last_year  = year(last(time_ind))
 
-tick_years = collect(
-    ceil(Int, first_year / 5) * 5 : 5 : last_year
-)
-
-xticks_custom = (
-    Date.(tick_years, 1, 1),
-    string.(tick_years)
-)
-
-#############
-nPerGroup=1
-T =size( SAR_res[1][:, 1:1, :])[1]
-#T =length(x)
+tick_years = collect(ceil(Int, first_year / 5) * 5 : 5 : last_year)
+xticks_custom = (Date.(tick_years, 1, 1),string.(tick_years))
+# ==========================================================
+# INTERCEPT POSTERIOR
+# ==========================================================
 
 if INTERCEPT
+
+    intercept_post = SAR_res[1][:, 1:1, :]
+
+    T_intercept, _, nDraws = size(intercept_post)
+
+    # Verify static intercept
+    if intercept_dynamics === :static
+        @show maximum(abs, diff(intercept_post; dims=1))
+        @show std(intercept_post[end, 1, :])
+        @show quantile(intercept_post[end, 1, :], [0.025, 0.5, 0.975])
+    end
+
+    # Expand to original observation frequency
+    intercept_expanded = expand_grouped_states(
+        intercept_post, nPerGroup, T_intercept
+    )
+
+    @assert size(intercept_expanded, 1) == length(time_ind)
+
     summarize_and_plot_t(
-        expand_grouped_states(
-            SAR_res[1][:, 1:1, :],
-            nPerGroup,
-            T
-        );
-        ylim = (-0.5, 1.5),
-        prefix = "Intercept",
-        #true_phi = true_intercept,
+        intercept_expanded;
+        ylim = (-0.6, 0.15),
+        prefix = intercept_dynamics === :static ?
+                 "Static intercept" : "Time-varying intercept",
         xindex = time_ind,
         xticks = xticks_custom
     )
 
-    maybe_save_plot("intercept_sma.pdf")
+    maybe_save_plot("intercept_$(intercept_dynamics).pdf")
+
 end
 
 # ==========================================================
@@ -104,11 +110,7 @@ if model_type == :SAR
     # Regular AR coefficients
     p_reg = p1[1]
 
-    trans_AR_reg = transform_theta(
-        SAR_res[1][:, startcol:(startcol + p_reg - 1), :],
-        ztrans = ztrans,
-        negative_signs = true
-    )
+    trans_AR_reg = transform_theta(SAR_res[1][:, startcol:(startcol + p_reg - 1), :];ztrans = ztrans,negative_signs = true)
 
     for j in 1:p_reg
         summarize_and_plot_t(
@@ -379,7 +381,6 @@ end
 # ==========================================================
 # MEASUREMENT VOLATILITY σ_{e,t}
 # ==========================================================
-
 if obs_var_type in (:SV, :SVDSP)
 
     sd_meas = reshape(
@@ -389,16 +390,32 @@ if obs_var_type in (:SV, :SVDSP)
         size(SAR_res[3], 2)
     )
 
-    sd = 1
-
     summarize_and_plot_t(
         sd_meas .* sd ./ sqrt(nPerGroup);
-        ylim = (0, 0.1),
+        ylim = (0, 0.8),
         prefix = L"\sigma_{e,t}",
-        #true_phi = true_sd
-        #xindex = time_group,
-        #xticks = nothing
     )
+
+elseif obs_var_type == :StudentT
+
+    σ_student_post = SAR_res[3]
+    λ_student_post = SAR_res[9]
+
+    # Reconstruct conditional measurement SD
+    sd_meas = reshape(σ_student_post, 1, :) ./
+              sqrt.(λ_student_post)
+
+    sd_meas = reshape(
+        sd_meas,
+        size(sd_meas, 1),
+        1,
+        size(sd_meas, 2)
+    )
+
+    summarize_and_plot_t(
+        sd_meas .* sd;
+        ylim = (0, 0.8),
+        prefix = L"\sigma_{e,t}")
 
 elseif obs_var_type == :static
 

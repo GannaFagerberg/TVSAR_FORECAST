@@ -30,11 +30,11 @@ using Statistics
 # Data
 ############################################################
 
-x = x_detrend
+x = x_train
 T = length(x)
 # plot(x)
 # T /(30)
-#120*30 * 24
+# 120*30 * 24
 #
 ############################################################
 # Model Specification
@@ -92,7 +92,7 @@ elseif model_type == :SARMA
 elseif model_type == :SAR
 
     season = s1 = s2 = [1, 24, 168]
-    p      = p1 = p2 = [1, 1, 2]
+    p      = p1 = p2 = [2, 3, 3]
     pFit   = sum(p1)
 
 else
@@ -105,7 +105,6 @@ nLags = pFit + (INTERCEPT ? (intercept_dynamics == :ll ? 2 : 1) : 0)
 # Total number of lags in all AR and MA polynomials
 p_max_ar = sum(p1 .* s1)
 p_max_ma = sum(p2 .* s2)
-
 p_max = [p_max_ar, p_max_ma]
 
 # ============================================================
@@ -192,7 +191,6 @@ end
 ############################################################
 # Hyperparameters and Regressor Setup
 ############################################################
-
 
 # ============================================================
 # Construct regressors by model type
@@ -311,7 +309,6 @@ end
 # Posterior shape parameters
 # ============================================================
 
-
 alpha_sigma = 0.001
 beta_sigma  = 0.001
 
@@ -354,8 +351,8 @@ else
 end
 
 ### Settings
-nBurn = 5000
-nIter = 3000
+nBurn = 3000
+nIter = 10000
 
 ###############
 # FILTER TYPE
@@ -556,12 +553,13 @@ modelSettings = (
             presample_AR = :posterior, # :posterior, :recursive
             presample_MA = :simple,    # :posterior
             
-            scaling      =:none,            # Scaling of state innov, can be :full, :diagonal or :none
+            scaling      =:none,       # Scaling of state innov, can be :full, :diagonal or :none
             FisherInfo   = nothing,    # Scaling for the state
-            normalization = true,
+            normalization = false,
             fixed_scaling = true,
             nCalibScale   = nothing,
-            freeze_iter   = 1000
+            freeze_iter   = 1000,
+            thin_factor = 1
             )
         
 nCalibScale = 1000

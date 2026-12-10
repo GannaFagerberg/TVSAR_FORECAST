@@ -28,16 +28,12 @@ plt_all=plot(df.DATE, df.passengers, legend=false)
 save_dir = raw"C:\Users\Anna Fagerberg\JuliaPackages\TVSAR_FORECAST\real_data\vehicle"
 savefig(plt_all,joinpath(save_dir, "TVSAR_vehicle_all.pdf"))
 
-
-
 @show nrow(df_train)
 @show first(df_train.DATE)
 @show last(df_train.DATE)
 
 #plot(y)
 logy= log.(y_train)
-#plot(logy[600:610])
-#T_thr = 605
 
 #sd     = maximum(logy[1:675-36])
 sd     = 1

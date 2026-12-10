@@ -76,8 +76,8 @@ function IEKFWorkspace(n::Int, ny::Int, nreg::Int, pfit::Int; T=Float64)
 end
 
 
-function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSettings)
-
+function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSettings;
+    save_filtering::Bool = false,ν_student::Float64 = 5.0)
     # ==================================================
     # Dimensions
     # ==================================================
@@ -91,7 +91,7 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     # ==================================================
     ϕ₀, κ₀, m₀, σ₀, ν₀, ψ₀, μ₀, Σ₀,
     σₑ, alpha_sigma, beta_sigma, alpha_sigma_hat,
-    α_ukf, β_ukf, κ_ukf, x_mean = priorSettings
+    α_ukf, β_ukf, κ_ukf, x_mean, sd = priorSettings
 
     # ==================================================
     # Algorithm settings
@@ -99,23 +99,33 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     nBurn, nIter, INTERCEPT, resid_label,method_label, model_type,
     SAR_conditional, obs_var_type , state_var_type, ma_regressor_type,
     clipped_partials,p_threshold, presample_AR,presample_MA,scaling,
-    FisherInfo,normalization,fixed_scaling,nCalibScale,freeze_iter  = algoSettings 
+    FisherInfo,normalization,fixed_scaling,nCalibScale,freeze_iter,thin_factor  = algoSettings 
+
+    if save_filtering && model_type != :SAR
+        error("Filtering storage currently supported only for :SAR.")
+    end
 
     # ==================================================
     # Model settings
     # ==================================================
     nPerGroup, s1, p1, s2, p2, p_max, nLags, iterations,
     Cargs, Z, activeLags_ma, activeLags_ar, 
-    cache_ma, cache_ar, ztrans,
-    updateσₙ, nMixComp, α, β,
-    ϕ̄₀, κ̄₀, m̄₀, σ̄₀, ν̄₀, ψ̄₀,
-    ϕ̄v, μ̄v, σ̄²ₙ,
-    intercept_dynamics, T_use = modelSettings
+    cache_ma, cache_ar, ztrans,updateσₙ, nMixComp, α, β, ϕ̄₀, κ̄₀, m̄₀, σ̄₀, ν̄₀, ψ̄₀,
+    ϕ̄v, μ̄v, σ̄²ₙ,intercept_dynamics, T_use = modelSettings
 
+    STATIC_INTERCEPT = INTERCEPT && intercept_dynamics === :static
+    NO_LEVEL_INNOV = INTERCEPT && intercept_dynamics in (:ll, :static)
+    nInnov = nLags - Int(NO_LEVEL_INNOV)
+
+    if STATIC_INTERCEPT
+        @assert scaling == :none "Static intercept with Fisher scaling not yet implemented."
+        @assert model_type == :SAR "Static intercept currently supported only for SAR."
+        @assert nPerGroup == 1 "Test static intercept first with ungrouped states."
+    end
     # ==================================================
     # Thinning
     # ==================================================
-    thin_factor = 1
+    #thin_factor = 1
     nPost = nIter - nBurn  # 13000 - 3000 = 10000
     nThin = div(nPost, thin_factor)  # 10000 / 10 = 700  
     thin_idx = 0
@@ -159,6 +169,22 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     # ==================================================
     σₑ = reshape(σₑ, :, 1)
 
+    # ==================================================
+    # Student-t measurement noise initialisation
+    # ==================================================
+    if obs_var_type == :StudentT
+
+        σ²_student, λ_student, σₑ =
+            init_student_t_noise(σₑ, T_all)
+
+        # Initialise the last two observations as potential outliers
+        λ_student[end-1:end] .= 0.0001
+
+        # Reconstruct conditional measurement standard deviations
+        σₑ .= reshape(sqrt.(σ²_student ./ λ_student), :, 1)
+
+    end
+
     μ  = fill(m₀, nLags)
     H = fill(m₀, T, nLags)
     H_prev = fill(m₀, T, nLags)
@@ -175,7 +201,7 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     
     #scale_post  = zeros(nLags,  nThin)
 
-    if INTERCEPT && intercept_dynamics === :ll
+    if INTERCEPT && intercept_dynamics in (:ll, :static)
         # State ordering: [c_t, d_t, coefficients...]
         # No stochastic volatility on level c_t
         Hpost  = zeros(T, nLags-1,  nThin)
@@ -222,7 +248,10 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     # ==================================================
     # Storage for MCMC draws
     # ==================================================
-    θpost  = zeros(T, nLags,  nThin)
+
+    θpost = zeros(T, nLags, nThin)
+    μ_T_post = save_filtering ? zeros(nLags, nThin) : nothing
+    Σ_T_post = save_filtering ? zeros(nLags, nLags, nThin) : nothing
 
     if obs_var_type in (:SV, :SVDSP)
         if nPerGroup>1
@@ -235,12 +264,14 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
         σₑpost = zeros(nThin)
     end
 
+    λ_student_post = obs_var_type == :StudentT ?
+    zeros(T_all, nThin) : nothing
+
     Σ_filt = zeros(T, nLags,  nThin)
     Σ_pred = zeros(T, nLags,  nThin)
     μ_filt = zeros(T, nLags,  nThin)
     μ_pred = zeros(T, nLags,  nThin)
-
-    static_state_var = zeros(nLags,  nThin)
+    static_state_var = zeros(nInnov, nThin)
 
     # ==================================================
     # Remaining code
@@ -323,64 +354,74 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     elseif model_type == :SAR
 
         σ0 = σₑ[1]
-
         σy = Statistics.var(@view Y[1:min(end, 30)])
-
         y_mx      = zeros(p_max[1], 1, nThin)
         residuals = fill(0.0, T_all)
-
         ϕ_mat      = Matrix{Float64}(undef, total_params, T)
         ϕ_expanded = Matrix{Float64}(undef, total_params, T_all)
 
 
     else
-
         error("model_type must be :SAR, :SMA, or :SARMA")
-
     end
 
 
-    # ==================================================
+    ############################################################
     # Stochastic volatility buffers
-    # ==================================================
+    ############################################################
+
     if obs_var_type in (:SV, :SVDSP)
 
-        pre_length = model_type == :SAR ? 0 : p_max[2]
+        pre_length = 0
 
-        h̄ = fill(m̄₀, T_all + pre_length)
+        # Latent volatility dimension
+        T_sv = nPerGroup > 1 ? T : T_all
+
+        h̄ = fill(Float64(m̄₀), T_sv)
         h̃ = h̄ .- m̄₀
 
-        hstar = zeros((T_all + 1) + pre_length)
-        hstar .= m̄₀
+        hstar = fill(Float64(m̄₀), T_sv + 1)
 
-        ξ̄ = ones(T_all + pre_length)
+        ξ̄ = ones(T_sv)
 
-        postDistsv = zeros(T_all + pre_length, nMixComp)
-        Ssv        = zeros(Int, T_all + pre_length)
+        postDistsv = zeros(T_sv, nMixComp)
+        Ssv        = zeros(Int, T_sv)
 
-        # Holders for SV parameters
-        μ̃post   = zeros(T, nThin)
-        ϕ̃post   = zeros(T, nThin)
-        σ̄²ₙpost = zeros(T, nThin)
+        ########################################################
+        # Posterior storage
+        ########################################################
 
-        h̃post = zeros(T_all, nThin)
+        μ̃post   = zeros(T_sv, nThin)
+        ϕ̃post   = zeros(T_sv, nThin)
+        σ̄²ₙpost = zeros(T_sv, nThin)
+        h̃post = zeros(T_sv, nThin)
 
-        # Allocate once outside Gibbs loop
+        ########################################################
+        # Original-scale and grouped standard deviations
+        ########################################################
+
         σₑ_full = Vector{Float64}(undef, T_all)
+        σₑ_g    = Vector{Float64}(undef, T_sv)
 
+        ########################################################
+        # Grouped SVDSP workspace
+        ########################################################
+
+        ws_svdsp = if obs_var_type == :SVDSP && nPerGroup > 1
+            GroupedSVDSPWorkspace(T_all, T)
+        else
+            nothing
+        end
     end
-
 
     # ==================================================
     # Static state variance
     # ==================================================
 
-    static_var = fill(0.0, nLags)
-
+    static_var = zeros(nInnov)
     if state_var_type == :static
         static_var .= exp.(H[1, :])
     end
-
 
     # ==================================================
     # DSP buffers
@@ -388,10 +429,8 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
 
     zprev_buf = zeros(T)
     zcurr_buf = zeros(T)
-
-    prop_sd_phi = fill(0.05, nLags)
-    acc_phi     = zeros(Int, nLags)
-
+    prop_sd_phi = fill(0.05, nInnov)
+    acc_phi     = zeros(Int, nInnov)
 
     # ==================================================
     # AR / MA / ARMA buffers
@@ -401,6 +440,8 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     kl_ma = length(activeLags_ma)
 
     if model_type == :SAR
+
+        intercept_true = zeros(nThin, T)
 
         pFit = sum(p1)
 
@@ -573,13 +614,37 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     Svec = zeros(nLags, nLags, T) # Storage for scaling matrices
 
 
-        println("Calibrating Scaling matrix from Laplace with no scaling")
+        println("Calibrating Scaling matrix the Gibbs run with no scaling")
 
-        algoSettingsCalibrate = (; algoSettings..., scaling=:none, nIter=nCalibScale,
-        nBurn=round(Int, 0.1 * nCalibScale), normalization=false, fixed_scaling=false)
+        algoSettingsCalibrate = (;
+            algoSettings...,
+            scaling = :none,
+            nIter = nCalibScale,
+            nBurn = round(Int, 0.1 * nCalibScale),
+            normalization = false,
+            fixed_scaling = false,
+            thin_factor = 1
+        )
+
         priorSettings = (; priorSettings..., m₀ = m₀);
 
-        θpost0, _  = GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSettingsCalibrate)
+
+        modelSettingsCalibrate = (;
+            modelSettings...,
+            Cargs = deepcopy(Cargs),
+            Z = copy(Z)
+        )
+
+        resCalibrate = GibbsSamplerTVSARMA_full(
+            y_g, Y,
+            priorSettings,
+            modelSettingsCalibrate,
+            algoSettingsCalibrate;
+            save_filtering = false
+        )
+
+        θpost0 = resCalibrate[1]
+        
         mu_hat = zeros(eltype(θpost0), nLags)
 
         ### Scaling based on all obs.
@@ -740,8 +805,10 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
 
 
     ######
-    #LOOP
+    #GIBBS LOOP
     ######
+
+    local init_y
 
    for i in 1:nIter # i=1
 
@@ -791,33 +858,131 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
         
     else
 
-        state = FFBSx(
-            U, y_g, A, B,  Cargs, Σₑ_g, Σₙ, μ₀, Σ₀,
+        ffbs_res = FFBSx(
+            U, y_g, A, B, Cargs, Σₑ_g, Σₙ, μ₀, Σ₀,
             iterations, α_ukf, β_ukf, κ_ukf, ws;
             resid_check = resid_label,
             mode = method_label,
             startcol = startcol,
-            INTERCEPT=INTERCEPT,
+            INTERCEPT = INTERCEPT,
             negative_signs = model_type == :SAR,
             cache = cache_use,
             ztrans = ztrans,
             clipped_partials = clipped_partials,
             p_threshold = p_threshold,
             intercept_dynamics = intercept_dynamics,
-            scaled = false
+            scaled = false,
+            return_filtering = save_filtering
         )
 
+        if save_filtering
+            state, μ_T, Σ_T = ffbs_res
+        else
+            state = ffbs_res
+        end
+
+        if STATIC_INTERCEPT
+            @assert all(state[:, 1] .== state[end, 1])
+        end
     end
         
+    ### NEW
+
+    # ==================================================
+    # Store aligned posterior draws for EKF forecasting
+    # BEFORE updating volatility processes
+    # ==================================================
+
+    if save_filtering &&
+    i > nBurn &&
+    ((i - nBurn) % thin_factor == 0)
+
+        thin_idx += 1
+
+        # --------------------------------------------------
+        # Sampled states
+        # --------------------------------------------------
+
+        θpost[:, :, thin_idx] .= state[2:end, :]
+
+        # --------------------------------------------------
+        # Terminal filtering moments
+        # --------------------------------------------------
+
+        μ_T_post[:, thin_idx] .= μ_T
+        Σ_T_post[:, :, thin_idx] .= Σ_T
+
+        # --------------------------------------------------
+        # State innovation volatility
+        # --------------------------------------------------
+
+        Hpost[:, :, thin_idx] .= H
+
+        ϕpost[:, thin_idx] .= ϕ
+        μpost[:, thin_idx] .= μ
+
+        if state_var_type == :static
+            static_state_var[:, thin_idx] .= static_var
+        end
+
+        # --------------------------------------------------
+        # Observation variance draws
+        # --------------------------------------------------
+
+        if obs_var_type in (:SV, :SVDSP)
+
+            if nPerGroup > 1
+                σₑpost[:, thin_idx] .=vec(σₑ)[1:nPerGroup:T_all]
+            else
+                σₑpost[:, thin_idx] .= vec(σₑ)
+            end
+
+        elseif obs_var_type == :StudentT
+            # Store the common Student-t scale
+            σₑpost[thin_idx] = sqrt(σ²_student)
+            # Store observation-specific local precisions
+            λ_student_post[:, thin_idx] .= λ_student
+        else
+            σₑpost[thin_idx] = σₑ[1]
+        end
+
+        # --------------------------------------------------
+        # Observation-volatility parameters
+        # --------------------------------------------------
+
+        if obs_var_type == :SV
+            μ̃post[:, thin_idx]   .= μ̄v
+            ϕ̃post[:, thin_idx]   .= ϕ̄v
+            σ̄²ₙpost[:, thin_idx] .= σ̄²ₙ
+
+        elseif obs_var_type == :SVDSP
+
+            h̃post[:, thin_idx] .= h̄
+            μ̃post[:, thin_idx] .= μ̄v
+            ϕ̃post[:, thin_idx] .= ϕ̄v
+
+        end
+
+        # --------------------------------------------------
+        # Presample observations used by the current FFBS
+        # --------------------------------------------------
+
+        if !SAR_conditional
+            y_mx[:, :, thin_idx] .= init_y
+        end
+    end
+
+    ### NEW
+    
     # ==================================================
     # Update log-volatility evolution
     # ==================================================
     
-    if intercept_dynamics === :ll
-        omega = diff(state[:, 2:end], dims = 1)
+    if INTERCEPT && intercept_dynamics in (:ll, :static)
+        omega = diff(state[:, 2:end], dims=1)
     else
-        omega = diff(state, dims = 1)  
-    end 
+        omega = diff(state, dims=1)
+    end
 
     # --------------------------------------------------
     # Standardize state innovations by Fisher scaling
@@ -884,8 +1049,9 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     else
 
         ### Var.
+        alpha_state_hat = alpha_sigma + size(omega, 1) / 2
         static_var .= compute_noise_SARMA(
-            alpha_sigma_hat,
+            alpha_state_hat,
             beta_sigma,
             omega
         )
@@ -898,14 +1064,6 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     # ============================================================
 
     if model_type == :SARMA
-
-        # ========================================================
-        # SARMA
-        # ========================================================
-
-        # --------------------------------------------------------
-        # Expand AR coefficients
-        # --------------------------------------------------------
 
         @inbounds Threads.@threads for t in 1:T
             row    = view(state, t+1, ar_cols)
@@ -996,11 +1154,7 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
         # --------------------------------------------------------
         # Learn MA regressors, then freeze
         # --------------------------------------------------------
-
-        # ==========================================================
-        # MA regressor construction
-        # ==========================================================
-
+        
         obs_ma = copy(Y)
         @inbounds for t in 1:T_all# t=1
             obs_ma[t] -= dot(@view(Z_ar[t, :]), @view(ϕ_expanded[:, t]))
@@ -1441,138 +1595,193 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
 
     elseif obs_var_type == :SVDSP
 
-        hstar, h̄, h̃, Ssv, ξ̄, ϕ̄v, μ̄v =
-            UpdateErrorVolatility_DSP(
-                residuals, h̄, hstar, h̃, ξ̄, ϕ̄v, μ̄v,
-                ϕ̄₀, κ̄₀, m̄₀, σ̄₀, ν̄₀, ψ̄₀,
-                mixLogχ²₁, postDistsv, m, v, Ssv, σ0^2;
-                σ̄²ₙ = 1.0,
-                offsetSV = eps()
-                #offsetSV = 10^-4
-            )
-
-        #if d_order == 1
-            σₑ = vec(reshape(exp.(hstar[2:end] ./ 2), :, 1))
-        #else
-            #σₑ = vec(reshape(exp.(hstar[3:end] ./ 2), :, 1))
-        #end
-
-
-    elseif obs_var_type == :static
-
-        σₑ = compute_noise_SARMA(
-            alpha_sigma_hat,
-            beta_sigma,
-            residuals
-        )
-        σₑ = fill(σₑ, T_all, 1)
-    else
-        error("obs_var_type must be :SV, :SVDSP, or :static")
-    end
-
-    # ==================================================
-    # Store draws
-    # ==================================================
-
-    if i > nBurn && ((i - nBurn) % thin_factor == 0)
-
-        thin_idx += 1
-        #idx = i - nBurn
-
-        θpost[:, :, thin_idx] .= state[2:end, :]
-        Hpost[:, :, thin_idx] .= H
-
-        # --------------------------------------------------
-        # Observation variance draws
-        # --------------------------------------------------
-
-        if obs_var_type in (:SV, :SVDSP)
-
             if nPerGroup > 1
-                σₑpost[:, thin_idx] .=σₑ_g
+
+                ####################################################
+                # Grouped SVDSP
+                ####################################################
+
+                hstar, h̄, h̃, Ssv, ξ̄, ϕ̄v, μ̄v =
+                    UpdateErrorVolatility_DSP_grouped(
+                        residuals,
+                        h̄, hstar, h̃, ξ̄, ϕ̄v, μ̄v,
+                        ϕ̄₀, κ̄₀, m̄₀, σ̄₀, ν̄₀, ψ̄₀,
+                        mixLogχ²₁, postDistsv, m, v, Ssv,
+                        σ0^2,
+                        ws_svdsp;
+                        g = nPerGroup,
+                        σ̄²ₙ = 1.0,
+                        offsetSV = eps()
+                    )
+
+                ####################################################
+                # Grouped observational standard deviations
+                ####################################################
+
+                @inbounds for b in 1:T
+
+                    σₑ_g[b] = exp(hstar[b + 1] / 2)
+
+                end
+
+                ####################################################
+                # Expand to original observation scale
+                ####################################################
+
+                expand_sigma_grouped!(σₑ,σₑ_g,nPerGroup,T_all)
+
             else
-                σₑpost[:, thin_idx] .= σₑ
+
+                ####################################################
+                # Original ungrouped SVDSP
+                ####################################################
+
+                hstar, h̄, h̃, Ssv, ξ̄, ϕ̄v, μ̄v =
+                    UpdateErrorVolatility_DSP(
+                        residuals,
+                        h̄, hstar, h̃, ξ̄, ϕ̄v, μ̄v,
+                        ϕ̄₀, κ̄₀, m̄₀, σ̄₀, ν̄₀, ψ̄₀,
+                        mixLogχ²₁, postDistsv, m, v, Ssv,
+                        σ0^2;
+                        σ̄²ₙ = 1.0,
+                        offsetSV = eps()
+                    )
+
+                @inbounds for t in 1:T_all
+
+                    σₑ[t] = exp(hstar[t + 1] / 2)
+
+                end
+
             end
 
+        elseif obs_var_type == :static
+
+            σₑ = compute_noise_SARMA(
+                alpha_sigma_hat,
+                beta_sigma,
+                residuals
+            )
+
+            σₑ = fill(σₑ, T_all, 1)
+
+        elseif obs_var_type == :StudentT
+
+        ######################################################
+        # Student-t measurement noise
+        ######################################################
+
+        @assert length(residuals) == T_all
+
+        σ²_student = update_student_t_noise!(
+                σₑ,
+                λ_student,
+                residuals,
+                σ²_student,
+                ν_student,
+                alpha_sigma,
+                beta_sigma)
         else
-            σₑpost[thin_idx] = σₑ[1]
+            error("obs_var_type must be :SV, :SVDSP, " *":static or :StudentT")
         end
 
-        ϕpost[:, thin_idx] .= ϕ
-        μpost[:, thin_idx] .= μ
+        # ==================================================
+        # Store draws
+        # ==================================================
 
-        #scale_post[:, thin_idx] .= σ²ₙ
-        #cond_mean_post[:, thin_idx] .= cond_mean
+        if !save_filtering && i > nBurn && ((i - nBurn) % thin_factor == 0)
 
-        # --------------------------------------------------
-        # Static state variance
-        # --------------------------------------------------
+            thin_idx += 1
+            #idx = i - nBurn
 
-        if state_var_type == :static
-            static_state_var[:, thin_idx] .= static_var
+            θpost[:, :, thin_idx] .= state[2:end, :]
+            Hpost[:, :, thin_idx] .= H
+            
+            # --------------------------------------------------
+            # Observation variance draws
+            # --------------------------------------------------
+            if obs_var_type in (:SV, :SVDSP)
+                if nPerGroup > 1
+                    σₑpost[:, thin_idx] .=vec(σₑ)[1:nPerGroup:T_all]
+                else
+                    σₑpost[:, thin_idx] .= vec(σₑ)
+                end
+            elseif obs_var_type == :StudentT
+                # Store the common Student-t scale
+                σₑpost[thin_idx] = sqrt(σ²_student)
+                # Store observation-specific local precisions
+                λ_student_post[:, thin_idx] .= λ_student
+            else
+                σₑpost[thin_idx] = σₑ[1]
+            end
+
+            ϕpost[:, thin_idx] .= ϕ
+            μpost[:, thin_idx] .= μ
+
+            #scale_post[:, thin_idx] .= σ²ₙ
+            #cond_mean_post[:, thin_idx] .= cond_mean
+
+            # --------------------------------------------------
+            # Static state variance
+            # --------------------------------------------------
+
+            if state_var_type == :static
+                static_state_var[:, thin_idx] .= static_var
+            end
+
+            # --------------------------------------------------
+            # Observation-volatility parameters
+            # --------------------------------------------------
+
+            if obs_var_type == :SV
+                μ̃post[:, thin_idx]   .= μ̄v
+                ϕ̃post[:, thin_idx]   .= ϕ̄v
+                σ̄²ₙpost[:, thin_idx]  .= σ̄²ₙ
+            elseif obs_var_type == :SVDSP 
+                h̃post[:, thin_idx] .= h̄
+                μ̃post[:, thin_idx] .= μ̄v
+                ϕ̃post[:, thin_idx] .= ϕ̄v
+            end
+
+
+            # --------------------------------------------------
+            # Model-specific storage
+            # --------------------------------------------------
+
+            if model_type == :SARMA
+
+                #errors_mx[:, :, thin_idx] .= residuals
+                y_mx[:, :, thin_idx] .= init_y
+
+            elseif model_type == :SAR
+
+                if !SAR_conditional
+                    y_mx[:, :, thin_idx] .= init_y
+                end
+
+                #intercept_true[thin_idx,:] = x_mean .* (1 .- ϕ_sum) + state[2:end, 1]
+                #intercept_true[thin_idx,:] =x_mean .* (1 .- ϕ_sum) + sd .* state[2:end, 1]
+
+                #elseif model_type == :SMA
+                #    errors_mx[:, :, thin_idx] .= errors_reg
+
+            end
         end
 
+        end # end Gibbs
 
-        # --------------------------------------------------
-        # Observation-volatility parameters
-        # --------------------------------------------------
-
-        if obs_var_type == :SV
-
-            μ̃post[:, thin_idx]   .= μ̄v
-            ϕ̃post[:, thin_idx]   .= ϕ̄v
-            σ̄²ₙpost[:, thin_idx]  .= σ̄²ₙ
- 
-        elseif obs_var_type == :SVDSP 
-
-            h̃post[:, thin_idx] .= h̄
-            μ̃post[:, thin_idx] .= μ̄v
-            ϕ̃post[:, thin_idx] .= ϕ̄v
-
-            #σ̄²ₙpost[:,idx] .= 1 ./ ξ̄
-        end
-
-
-        # --------------------------------------------------
-        # Model-specific storage
-        # --------------------------------------------------
+        # ==================================================
+        # Return draws
+        # ==================================================
 
         if model_type == :SARMA
 
-            #errors_mx[:, :, thin_idx] .= residuals
-            y_mx[:, :, thin_idx] .= init_y
-
-        elseif model_type == :SAR
-
-            if !SAR_conditional
-                y_mx[:, :, thin_idx] .= init_y
-            end
-
-            #intercept_true[thin_idx,:] = x_mean .* (1 .- ϕ_sum) + state[2:end, 1]
-
-            #intercept_true[thin_idx,:] =
-            #    x_mean .* (1 .- ϕ_sum) + sd .* state[2:end, 1]
-
-            #elseif model_type == :SMA
-            #    errors_mx[:, :, thin_idx] .= errors_reg
-
-        end
-    end
-
-    end # end Gibbs
-
-    # ==================================================
-    # Return draws
-    # ==================================================
-
-    if model_type == :SARMA
-
-        return θpost, Hpost, σₑpost, ϕpost, μpost, errors_mx, y_mx
+            return θpost, Hpost, σₑpost, ϕpost, μpost, errors_mx, y_mx
 
 
-    elseif model_type == :SMA
+        elseif model_type == :SMA
 
-        return θpost, Hpost, σₑpost, ϕpost, μpost, errors_mx
+            return θpost, Hpost, σₑpost, ϕpost, μpost, errors_mx
 
 
     elseif model_type == :SAR
@@ -1581,35 +1790,61 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
 
             if obs_var_type in (:SV, :SVDSP)
 
-                return θpost, Hpost, σₑpost,
-                        ϕpost, μpost,
-                        μ̃post, ϕ̃post, h̃post, σ̄²ₙpost,
-                        y_mx, static_state_var
-                        #intercept_true
+                res = (
+                    θpost, Hpost, σₑpost,
+                    ϕpost, μpost,
+                    μ̃post, ϕ̃post, h̃post, σ̄²ₙpost,
+                    y_mx, static_state_var
+                )
 
             else
 
-                return θpost, Hpost, σₑpost,ϕpost, μpost,y_mx, static_state_var, cond_mean_post
-                #intercept_true, 
-                #Svec[:,:,T]
+                res = (
+                    θpost, Hpost, σₑpost,
+                    ϕpost, μpost,
+                    y_mx, static_state_var, cond_mean_post
+                )
+
             end
 
         else
 
             if obs_var_type in (:SV, :SVDSP)
 
-                return θpost, Hpost, σₑpost,
+                res = (
+                    θpost, Hpost, σₑpost,
                     ϕpost, μpost,
                     μ̃post, ϕ̃post, h̃post, σ̄²ₙpost,
                     static_state_var, intercept_true
+                )
 
             else
 
-                return θpost, Hpost, σₑpost,
+                res = (
+                    θpost, Hpost, σₑpost,
                     ϕpost, μpost
+                )
+
             end
 
         end
+
+        # ==================================================
+        # NEW: Student-t local precision posterior
+        # ==================================================
+
+        if obs_var_type == :StudentT
+
+            res = (res..., λ_student_post)
+
+        end
+
+        # ==================================================
+        # Terminal filtering moments
+        # ==================================================
+
+        return save_filtering ?
+            (res..., μ_T_post, Σ_T_post) : res
 
     else
 
@@ -1620,9 +1855,7 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
 
     end
 
-end
-
-
+    end
     
 ### FFBS
 function FFBSx(
@@ -1639,7 +1872,9 @@ function FFBSx(
     p_threshold::Float64 = Inf,
     intercept_dynamics::Union{Symbol,Nothing} = nothing,
     scaled::Bool = false,
-    Sdiag = nothing
+    Sdiag = nothing,
+    filter_only::Bool = false,
+    return_filtering::Bool = false
 )
 
    # unpack what you use inside
@@ -1704,7 +1939,7 @@ function FFBSx(
         #Σₑt = Diagonal(Σₑ_g[t])
         #copyto!(Σₑt.diag, Σₑ_g[t])
 
-        if intercept_dynamics === :ll && INTERCEPT
+        if INTERCEPT && intercept_dynamics in (:ll, :static)
             Σₙ_base = staticΣₙ ? Σₙ : Σₙ[t]
             fill!(Σₙ_buf, 0.0)
             Σₙ_buf[2:end, 2:end] .= Σₙ_base
@@ -1725,18 +1960,9 @@ function FFBSx(
         #Ω̄_buf .+= Σₙt
 
         if scaled==true
-            #σ2_global  = mean(getindex.(Σₑ, 1))
             Σₙt_scaled  = copy(Σₙt)
-            #Σₙt_scaled[1,1] *= σ2_global
             Σₙt_scaled[diagind(Σₙt_scaled)] .*= Sdiag
             Ω̄_buf .+= Σₙt_scaled
-            
-            #length(Σₙt_scaled[diagind(Σₙt_scaled)])
-            #length(Sdiag)
-            #Σₙt_scaled *= S.^2
-            #Σₙt_scaled = copy(Σₙt)
-            #Σₙt_scaled[1,1] *= Σₑ[t][1]
-            #Ω̄_buf .+= Σₙt_scaled
         else
             Ω̄_buf .+= Σₙt
         end
@@ -1765,43 +1991,35 @@ function FFBSx(
         # swap
         μ, μ_upd = μ_upd, μ
         Σ, Σ_upd = Σ_upd, Σ
-
-         #μ =  μ_filter[5, :]
-         #Σ =   Σ_filter[:, :, 5] 
-        
         μ_filter[t, :]    .= μ
         Σ_filter[:, :, t] .= Σ
         μ_pred[t, :]      .= μ̄_buf
         Σ_pred[:, :, t]   .= Ω̄_buf
     end
 
+    # ==================================================
+    # Return terminal filtering moments for forecasting
+    # ==================================================
+
+    static_intercept = INTERCEPT && intercept_dynamics === :static
+
+    if filter_only
+        return copy(μ), copy(Σ)
+    end
+
     # ---- backward sampling ----
-    #KG_buf   = zeros(n, n)
-    #tmp_vec  = zeros(n)
-    #tmp_mat  = zeros(n, n)
-    #tmp_mat2 = zeros(n, n)
-
-    #X = zeros(T, n)
-    #copyto!(view(X, T, :),rand(MvNormal(view(μ_filter, T, :),Hermitian(view(Σ_filter, :, :, T)))))
-
     X = zeros(T, n)
 
     @views begin
-        
         copyto!(tmp_mat, Σ_filter[:, :, T])
-
         @inbounds for i in 1:n
             tmp_mat[i, i] += 1e-12
         end
-
         Htmp = Hermitian(tmp_mat)   # create once OUTSIDE
         FT = cholesky!(Htmp)
-
         randn!(tmp_vec)
         mul!(tmp_vec, FT.L, tmp_vec)
-
         copyto!(view(X, T, :), view(μ_filter, T, :))
-        
         @inbounds for i in 1:n
             X[T, i] += tmp_vec[i]
         end
@@ -1809,39 +2027,27 @@ function FFBSx(
 
     #At_next = ndims(A) == 3 ? @view(A[:, :, t+1]) : A
    @inbounds for t = (T-1):-1:1 #t=1
-
         xt      = @view X[t, :]
         xnext   = @view X[t+1, :]
         μfilt   = @view μ_filter[t, :]
         Σfilt   = @view Σ_filter[:, :, t]
         μpred   = @view μ_pred[t+1, :]
         Σpred   = @view Σ_pred[:, :, t+1]
-
-        BackwardSim!(
-            xt,
-            xnext,
-            μfilt,
-            Σfilt,
-            μpred,
-            Σpred,
-            A,
-            KG_buf, tmp_vec, tmp_mat, tmp_mat2
-        )
+        BackwardSim!(xt,xnext, μfilt,Σfilt,μpred,Σpred,A,KG_buf, tmp_vec, tmp_mat, tmp_mat2;
+        static_intercept = static_intercept)
     end
    
     x0 = zeros(n)
-    BackwardSim!(
-        x0,
-        view(X, 1, :),
-        μ₀,
-        Σ₀,
-        view(μ_pred, 1, :),
-        view(Σ_pred, :, :, 1),
-        A, 
-        KG_buf, tmp_vec, tmp_mat, tmp_mat2
-    )
+    BackwardSim!(x0,view(X, 1, :),μ₀,Σ₀,view(μ_pred, 1, :), view(Σ_pred, :, :, 1),A, KG_buf, tmp_vec, tmp_mat, tmp_mat2;
+    static_intercept = static_intercept)
 
-    return [x0'; X]
+    if return_filtering
+        return [x0'; X],
+            copy(μ_filter[T, :]),
+            copy(Σ_filter[:, :, T])
+    else
+        return [x0'; X]
+    end
 end
 
 ###
@@ -1898,112 +2104,75 @@ function kalmanfilter_update_IEKF_seq!(
 
   
     @views begin
-
         # --------------------------------------------------
         # compute regression terms ψ(θ)
         # --------------------------------------------------
+        θ₀ = INTERCEPT ? μ̄[1] : zero(eltype(μ̄))
+        θ_work = INTERCEPT ? μ̄[startcol:end] : μ̄
 
-       θ₀ = INTERCEPT ? μ̄[1] : zero(eltype(μ̄))
-       θ_work = INTERCEPT ? μ̄[startcol:end] : μ̄
-
-       MultiSARMAtoReg_cached!(
-            reg_terms,
-            θ_work,
-            cache;
-            ztrans=ztrans,
-            negative_signs=negative_signs
-        )
-
+        MultiSARMAtoReg_cached!(reg_terms,θ_work,cache;ztrans=ztrans,negative_signs=negative_signs)
         # --------------------------------------------------
         # Jacobian
-        # --------------------------------------------------
-
-        jacobian_C_fast!(
-            C̄,
-            reg_terms,
-            Jg,
-            μ̄,
-            Cargs,
-            cache,
-            INTERCEPT=INTERCEPT,
-            ztrans=ztrans,
-            startcol=startcol,
-            negative_signs=negative_signs
-        )
-
+        # -------------------------------------------------
+        jacobian_C_fast!(C̄,reg_terms,Jg,μ̄,Cargs,cache,INTERCEPT=INTERCEPT,ztrans=ztrans,startcol=startcol,negative_signs=negative_signs)
 
         # --------------------------------------------------
         # residuals: y − h(μ̄)
         # --------------------------------------------------
-
         compute_resid!(resid, y, reg_terms, Cargs, θ₀)
+        # ==================================================
+        # CASE 1: sequential EKF for grouped observations
+        # ==================================================
+    
+        if ny > 1
+        ekf_update_sequential_diagR2!(μ,Σ,μ̄, Ω̄, C̄,resid,Σₑ,ws;joseph = false)
+        clamp_partials!(μ, startcol, p_threshold)
+        return nothing
+    end
 
     # ==================================================
-    # CASE 1: sequential EKF for grouped observations
+    # CASE 2: scalar fallback (ny == 1)
     # ==================================================
-    if ny > 1
 
-        ekf_update_sequential_diagR2!(
-            μ,
-            Σ,
-            μ̄,
-            Ω̄,
-            C̄,
-            resid,
-            Σₑ,
-            ws;
-            joseph = false
-        )
+    tmp = similar(μ)
+    mul!(tmp, Ω̄, view(C̄,1,:))
+    s = dot(view(C̄,1,:), tmp) + Σₑ[1]
 
+    # K = Ω̄ * C̄' / s
+    @inbounds for i in 1:n
+        K[i,1] = zero(eltype(K))
+        for k in 1:n
+            K[i,1] += Ω̄[i,k] * C̄[1,k]
+        end
+        K[i,1] /= s
+    end
+
+    # μ = μ̄ + K * resid
+    @inbounds for i in 1:n
+        μ[i] = μ̄[i] + K[i,1] * resid[1]
+    end
 
     clamp_partials!(μ, startcol, p_threshold)
 
-    return nothing
-end
-
-# ==================================================
-# CASE 2: scalar fallback (ny == 1)
-# ==================================================
-
-tmp = similar(μ)
-mul!(tmp, Ω̄, view(C̄,1,:))
-s = dot(view(C̄,1,:), tmp) + Σₑ[1]
-
-# K = Ω̄ * C̄' / s
-@inbounds for i in 1:n
-    K[i,1] = zero(eltype(K))
-    for k in 1:n
-        K[i,1] += Ω̄[i,k] * C̄[1,k]
+    # Joseph covariance update
+    @inbounds for i in 1:n, j in 1:n
+        tmp_n_n[i,j] = I_n[i,j] - K[i,1] * C̄[1,j]
     end
-    K[i,1] /= s
-end
 
-# μ = μ̄ + K * resid
-@inbounds for i in 1:n
-    μ[i] = μ̄[i] + K[i,1] * resid[1]
-end
+    mul!(tmp_n_n2, tmp_n_n, Ω̄)
+    mul!(Σ, tmp_n_n2, tmp_n_n')
 
-clamp_partials!(μ, startcol, p_threshold)
+    @inbounds for i in 1:n, j in 1:n
+        Σ[i,j] += K[i,1] * Σₑ[1] * K[j,1]
+    end
 
-# Joseph covariance update
-@inbounds for i in 1:n, j in 1:n
-    tmp_n_n[i,j] = I_n[i,j] - K[i,1] * C̄[1,j]
-end
+    @inbounds for j in 1:n, i in j+1:n
+        Σ[i,j] = Σ[j,i]
+    end
 
-mul!(tmp_n_n2, tmp_n_n, Ω̄)
-mul!(Σ, tmp_n_n2, tmp_n_n')
-
-@inbounds for i in 1:n, j in 1:n
-    Σ[i,j] += K[i,1] * Σₑ[1] * K[j,1]
-end
-
-@inbounds for j in 1:n, i in j+1:n
-    Σ[i,j] = Σ[j,i]
-end
-
-return nothing
+    return nothing
     
-end
+    end
 end
 
 
@@ -2140,8 +2309,89 @@ function ekf_update_sequential_diagR2!(
     return nothing
 end
 
-
 function BackwardSim!(
+    out_x, x_next, μ_filt, Σ_filt,
+    μ_pred_next, Σ_pred_next, A,
+    J_buf, tmp_vec, tmp_mat, tmp_mat2;
+    static_intercept::Bool = false
+)
+
+    # Predicted covariance
+    Σp = Matrix(Σ_pred_next)
+
+    if !static_intercept
+        @inbounds for i in axes(Σp, 1)
+            Σp[i, i] += 1e-12
+        end
+    end
+
+    Fp = cholesky!(Hermitian(Σp))
+
+    # Backward gain
+    mul!(tmp_mat2, Σ_filt, A')
+    ldiv!(tmp_mat, Fp, tmp_mat2')
+    J_buf .= tmp_mat'
+
+    # Backward mean
+    @. tmp_vec = x_next - μ_pred_next
+    mul!(out_x, J_buf, tmp_vec)
+    @. out_x += μ_filt
+
+    # Backward covariance
+    mul!(tmp_mat2, J_buf, Σ_pred_next)
+    mul!(tmp_mat, tmp_mat2, J_buf')
+    @. tmp_mat = Σ_filt - tmp_mat
+
+    if static_intercept
+
+        # Exact deterministic intercept transition
+        out_x[1] = x_next[1]
+
+        # Sample only the stochastic coefficient components
+        idx = 2:length(out_x)
+
+        if !isempty(idx)
+            Psub = Matrix(Symmetric(
+                view(tmp_mat, idx, idx)
+            ))
+
+            F = eigen(Symmetric(Psub))
+
+            tol = 100 * eps(Float64) *
+                  max(opnorm(Σ_filt), opnorm(Σ_pred_next), eps())
+
+            minimum(F.values) >= -tol ||
+                error("Invalid backward covariance for static intercept.")
+
+            vals = max.(F.values, 0.0)
+
+            out_x[idx] .+= F.vectors *
+                (sqrt.(vals) .* randn(length(idx)))
+        end
+
+    else
+
+        # Existing backward sampling
+        try
+            Fback = cholesky!(Hermitian(tmp_mat))
+            randn!(tmp_vec)
+            mul!(tmp_vec, Fback.L, tmp_vec)
+            @. out_x += tmp_vec
+
+        catch err
+            if err isa LinearAlgebra.PosDefException
+                copyto!(out_x, x_next)
+            else
+                rethrow()
+            end
+        end
+
+    end
+
+    return out_x
+end
+
+function BackwardSim_ref!(
     out_x,
     x_next,
     μ_filt, Σ_filt,
@@ -2478,12 +2728,9 @@ function kalmanfilter_update_sarma!(
     C_ma   = ws_ma.C̄
     reg_ma = ws_ma.reg_terms
     Jg_ma  = ws_ma.Jg
-
-    # -------- combined buffers --------
     # -------- combined buffers --------
         resid = ws_ar.resid
         K     = zeros(eltype(μ), n, ny)
-
         tmp_ny_n = Matrix{Float64}(undef, ny, n)
         tmp_n_ny = Matrix{Float64}(undef, n, ny)
         tmp_n_n  = Matrix{Float64}(undef, n, n)
@@ -2493,94 +2740,33 @@ function kalmanfilter_update_sarma!(
         I_n      = Matrix{Float64}(LinearAlgebra.I, n, n)
 
     @views begin
-
         # --------------------------------------------------
         # compute regression terms ψ(θ)
         # --------------------------------------------------
-
         θ₀ = INTERCEPT ? μ̄[1] : zero(eltype(μ̄))
-
         θ_ar = view(μ̄, ar_cols)
         θ_ma = view(μ̄, ma_cols)
-
-        MultiSARMAtoReg_cached!(
-            reg_ar,
-            θ_ar,
-            cache_ar;
-            ztrans = ztrans,
-            negative_signs = true
-        )
-
-        MultiSARMAtoReg_cached!(
-            reg_ma,
-            θ_ma,
-            cache_ma;
-            ztrans = ztrans,
-            negative_signs = false
-        )
-
+        MultiSARMAtoReg_cached!(reg_ar,θ_ar,cache_ar;ztrans = ztrans,negative_signs = true)
+        MultiSARMAtoReg_cached!(reg_ma,θ_ma,cache_ma;ztrans = ztrans,negative_signs = false)
         # --------------------------------------------------
         # Jacobian
         # --------------------------------------------------
-
         θ_ar_input = INTERCEPT ? [θ₀; θ_ar] : θ_ar
-
-        jacobian_C_fast!(
-            C_ar,
-            reg_ar,
-            Jg_ar,
-            θ_ar_input,
-            [view(cargsj, 1:kl_ar) for cargsj in Cargs],
-            cache_ar,
-            INTERCEPT = INTERCEPT,
-            ztrans = ztrans,
-            startcol=  startcol,
-            negative_signs = true
-        )
-
-        jacobian_C_fast!(
-            C_ma,
-            reg_ma,
-            Jg_ma,
-            θ_ma,
-            [view(cargsj, kl_ar+1:kl_ar+kl_ma) for cargsj in Cargs],
-            cache_ma,
-            INTERCEPT = false,
-            ztrans = ztrans,
-            startcol=  startcol,
-            negative_signs = false
-        )
-
+        jacobian_C_fast!(C_ar,reg_ar,Jg_ar,θ_ar_input,[view(cargsj, 1:kl_ar) for cargsj in Cargs],cache_ar,INTERCEPT = INTERCEPT,ztrans = ztrans,startcol=  startcol,negative_signs = true)
+        jacobian_C_fast!(C_ma,reg_ma,Jg_ma,θ_ma,[view(cargsj, kl_ar+1:kl_ar+kl_ma) for cargsj in Cargs],cache_ma,INTERCEPT = false,ztrans = ztrans,startcol=  startcol,negative_signs = false)
         fill!(C̄, 0.0)
         @views C̄[:, 1:nar_inter] .= C_ar
         @views C̄[:, ma_cols] .= C_ma
-
         # --------------------------------------------------
         # residuals: y − h(μ̄)
         # --------------------------------------------------
-
         compute_resid_sarma!(resid, y, reg_ar, reg_ma, Cargs, θ₀,kl_ar,kl_ma)
-
         # ==================================================
         # CASE 1: sequential EKF for grouped observations
         # ==================================================
     if ny > 1
-
-        ekf_update_sequential_diagR2!(
-            μ,
-            Σ,
-            μ̄,
-            Ω̄,
-            C̄,
-            resid,
-            Σₑ,
-            ws_sarma;
-            joseph = false
-        )
-
-
-    clamp_partials!(μ, startcol, p_threshold)
-
+        ekf_update_sequential_diagR2!(μ,Σ,μ̄,Ω̄,C̄,resid,Σₑ,ws_sarma;joseph = false)
+        clamp_partials!(μ, startcol, p_threshold)
     return nothing
 end
 

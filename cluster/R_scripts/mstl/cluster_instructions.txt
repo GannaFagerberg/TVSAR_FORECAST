@@ -1,0 +1,25 @@
+Prophet default annual (4,3,10), extension 53–72
+Copy the three scripts to ~/TVSAR_FORECAST/cluster/scripts/prophet.
+
+cd ~/TVSAR_FORECAST/cluster/scripts/prophet
+mkdir -p logs
+sbatch --array=53 submit_prophet_default_annual.sh
+squeue -u $USER
+
+# After completion, check the test origin:
+P="$HOME/TVSAR_FORECAST/cluster/results/AUS_ELEC_PROPHET_DEFAULT/prophet_default"
+ls -lh "$P"/origin_0053*
+cat "$P/origin_0053_metrics.csv"
+# Expect K24=4, K168=3, Kyear=10, yearly_seasonality=TRUE, 25 changepoints.
+# If successful, submit remaining origins:
+sbatch --array=54-72%8 submit_prophet_default_annual.sh
+squeue -u $USER
+
+# After all jobs finish:
+module load buildtool-easybuild/5.2.1-hpca3ef7d197
+module load GCC/14.3.0 R/4.5.2
+export R_LIBS_USER="$HOME/R/x86_64-pc-linux-gnu-library/4.5"
+Rscript collect_prophet_default_annual.R
+ls -lh "$P"/*_21_72.csv
+
+Existing origins 21–52 are protected. Partial results or error markers require inspection before retrying. Original aggregate filenames are preserved.
