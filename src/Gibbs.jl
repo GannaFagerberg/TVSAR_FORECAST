@@ -1888,12 +1888,32 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
 
         end
 
-        # ==================================================
+       # ==================================================
         # Terminal filtering moments
         # ==================================================
 
-        return save_filtering ?
+        res = save_filtering ?
             (res..., μ_T_post, Σ_T_post) : res
+
+        # ==================================================
+        # Optional seasonal volatility posterior
+        # ==================================================
+
+        if seasonal_SV
+
+            seasonal_sv_post = (
+                γ_post = γ_sv_post,
+                h_terminal_post = h_sv_terminal_post,
+                period = period_SV,
+                K = K_SV,
+                T_all = T_all
+            )
+
+            res = (res..., seasonal_sv_post)
+
+        end
+
+        return res
 
     else
 
