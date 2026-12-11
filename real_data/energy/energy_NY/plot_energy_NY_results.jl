@@ -13,7 +13,8 @@ using LaTeXStrings
 # ==========================================================
 
 save_label =false
-save_dir = raw"C:\Users\Anna Fagerberg\JuliaPackages\TVSAR_FORECAST\real_data\energy\NY\plots"
+
+save_dir = raw"C:\Users\Anna Fagerberg\JuliaPackages\TVSAR_FORECAST\real_data\vehicle"
 
 if save_label
     mkpath(save_dir)
@@ -25,6 +26,7 @@ function maybe_save_plot(filename)
     end
 end
 
+
 default(
     background_color = :white,
     background_color_subplot = :white,
@@ -32,219 +34,150 @@ default(
     grid = false
 )
 
-# ============================================================
-# Plotting level
-# ============================================================
-
-# :grouped  = one posterior state per 30-day estimation group
-# :original = expand posterior states back to daily resolution
-#plot_level = :grouped
-plot_level = :original
-
-# ============================================================
-# Time index
-# ============================================================
-
-# Data actually entering the model
-timestamp_model = timestamp_train[8:end]
-
-# Group size used in estimation
-nPerGroup_fit = modelSettings.nPerGroup   # e.g. 30
-
-# Number of posterior groups
+# Posterior states: one point per estimated 30-day group
 T_group = size(SAR_res[1], 1)
 
+# Group size used in estimation
+nPerGroup_fit = modelSettings.nPerGroup   # = 720
 
-# ------------------------------------------------------------
-# Group-level time index: midpoint of each 30-day block
-# ------------------------------------------------------------
+nPerGroup_plot = 1
 
+T = length(x)
+
+# Data actually entering the model
+timestamp_model = timestamp_train
+
+# Put each posterior state at midpoint of its 30-day estimation block
 idx_group = [
     (g - 1) * nPerGroup_fit + cld(nPerGroup_fit, 2)
     for g in 1:T_group
 ]
 
-time_group = timestamp_model[idx_group]
-
-
-# ============================================================
-# Plotting resolution
-# ============================================================
-
-# :grouped  = one coefficient value per estimated group
-# :original = repeat grouped coefficients over daily observations
-plot_level = :grouped
-# plot_level = :original
-
-timestamp_model = timestamp_train[8:end]
-
-nPerGroup_fit = modelSettings.nPerGroup
-T_group       = size(SAR_res[1], 1)
-
-# Number of observations that can be represented by the
-# estimated grouped states
-T_original = min(
-    length(timestamp_model),
-    T_group * nPerGroup_fit
-)
-
-
-# ------------------------------------------------------------
-# Group-level dates: midpoint of each estimation block
-# ------------------------------------------------------------
-
-idx_group = [
-    (g - 1) * nPerGroup_fit + cld(nPerGroup_fit, 2)
-    for g in 1:T_group
-]
-
-time_group = timestamp_model[idx_group]
-
-
-# ------------------------------------------------------------
-# Helper: put posterior states on requested plotting resolution
-# ------------------------------------------------------------
-
-function states_for_plot(x)
-
-    if plot_level == :grouped
-
-        return (
-            expand_grouped_states(x, 1, T_group),
-            time_group
-        )
-
-    elseif plot_level == :original
-
-        return (
-            expand_grouped_states(
-                x,
-                nPerGroup_fit,
-                T_original
-            ),
-            timestamp_model[1:T_original]
-        )
-
-    else
-        error("plot_level must be :grouped or :original")
-    end
-end
-
+#time_ind = timestamp_train[idx_group]
+time_ind = 1:T_group
 
 # ============================================================
-# Date ticks
+# Cleaner date ticks for long monthly series
 # ============================================================
 
-time_plot_ref = plot_level == :grouped ?
-                time_group :
-                timestamp_model[1:T_original]
+first_year = year(first(time_ind))
+last_year  = year(last(time_ind))
 
-first_year = year(first(time_plot_ref))
-last_year  = year(last(time_plot_ref))
-
-tick_years = collect(
-    ceil(Int, first_year / 2) * 2 : 2 : last_year
-)
-
-xticks_custom = (
-    Date.(tick_years, 1, 1),
-    string.(tick_years)
-)
-# ============================================================
-# Plot intercept
-# ============================================================
+tick_years = collect(ceil(Int, first_year / 5) * 5 : 5 : last_year)
+xticks_custom = (Date.(tick_years, 1, 1),string.(tick_years))
+# ==========================================================
+# INTERCEPT POSTERIOR
+# ==========================================================
 
 if INTERCEPT
 
-    state_plot, time_plot = states_for_plot(
-        SAR_res[1][:, 1:1, :]
-    )
+    intercept_post = SAR_res[1][:, 1:1, :]
+    T_intercept, _, nDraws = size(intercept_post)
 
-    summarize_and_plot_t(
-        state_plot;
-        ylim = (-0.5, 1.5),
-        prefix = "Intercept ($plot_label)",
-        xindex = time_plot,
-        xticks = xticks_custom
-    )
-
-    maybe_save_plot("intercept_sma_$(file_suffix).pdf")
-end
-
-
-# ============================================================
-# AR BLOCK
-# ============================================================
-
-# ------------------------------------------------------------
-# Regular AR coefficients
-# ------------------------------------------------------------
-
-p_reg = p1[1]
-
-trans_AR_reg = transform_theta(
-    SAR_res[1][:, startcol:(startcol + p_reg - 1), :],
-    ztrans = ztrans,
-    negative_signs = true
-)
-
-for j in 1:p_reg
-
-    state_plot, time_plot = states_for_plot(
-        trans_AR_reg[:, j:j, :]
-    )
-
-    summarize_and_plot_t(
-        state_plot;
-        ylim = (-2, 2),
-        prefix = latexstring("\\phi_{$j,t}"),
-        xindex = time_plot,
-        xticks = xticks_custom
-    )
-
-    maybe_save_plot("phi_$(j).pdf")
-end
-
-
-# ------------------------------------------------------------
-# Seasonal AR coefficients
-# ------------------------------------------------------------
-
-seasonal_startcol = startcol + p1[1]
-
-for k in 2:length(s1)
-
-    p_seas = p1[k]
-    s      = s1[k]
-
-    cols = seasonal_startcol:(seasonal_startcol + p_seas - 1)
-
-    trans_AR_seas = transform_theta(
-        SAR_res[1][:, cols, :],
-        ztrans = ztrans,
-        negative_signs = true
-    )
-
-    for j in 1:p_seas
-
-        state_plot, time_plot = states_for_plot(
-            trans_AR_seas[:, j:j, :]
-        )
-
-        summarize_and_plot_t(
-            state_plot;
-            ylim = (-2, 2),
-            prefix = latexstring("\\Phi_{$j,t}^{($s)}"),
-            xindex = time_plot,
-            xticks = xticks_custom
-        )
-
-        maybe_save_plot("Phi_$(j)_s$(s).pdf")
+    # Verify static intercept
+    if intercept_dynamics === :static
+        @show maximum(abs, diff(intercept_post; dims=1))
+        @show std(intercept_post[end, 1, :])
+        @show quantile(intercept_post[end, 1, :], [0.025, 0.5, 0.975])
     end
 
-    seasonal_startcol += p_seas
+    # Expand to original observation frequency
+    intercept_expanded = expand_grouped_states(intercept_post, nPerGroup_plot, T_intercept)
+
+    @assert size(intercept_expanded, 1) == length(time_ind)
+
+    summarize_and_plot_t(
+        intercept_expanded;
+        ylim = (-0.6, 0.15),
+        prefix = intercept_dynamics === :static ?
+                 "Static intercept" : "Time-varying intercept",
+        xindex = time_ind,
+        xticks = xticks_custom
+    )
+
+     intercept_expanded2 = expand_grouped_states(intercept_post, nPerGroup, T)
+
+    summarize_and_plot_t(
+        intercept_expanded2;
+        ylim = (-0.6, 0.15),
+        prefix = intercept_dynamics === :static ?
+                 "Static intercept" : "Time-varying intercept",
+        xindex = 1:T,
+        xticks = nothing
+    )
+
+    maybe_save_plot("intercept_$(intercept_dynamics).pdf")
+
 end
 
+# ==========================================================
+# AR / MA COEFFICIENTS
+# ==========================================================
+
+if model_type == :SAR
+
+    # ======================================================
+    # AR BLOCK
+    # ======================================================
+
+    # Regular AR coefficients
+    p_reg = p1[1]
+    trans_AR_reg = transform_theta(SAR_res[1][:, startcol:(startcol + p_reg - 1), :];ztrans = ztrans,negative_signs = true)
+
+    for j in 1:p_reg
+        summarize_and_plot_t(
+            expand_grouped_states(
+                trans_AR_reg[:, j:j, :],
+                nPerGroup_plot,
+                T_group
+            );
+            ylim = (-2, 2),
+            prefix = latexstring("\\phi_{$j,t}"),
+            #true_phi = phi,
+            xindex = time_ind,
+        xticks = xticks_custom
+        )
+
+        maybe_save_plot("phi_$(j).pdf")
+    end
+
+    # Seasonal AR coefficients
+    seasonal_startcol = startcol + p1[1]
+
+    for k in 2:length(s1)
+
+        p_seas = p1[k]
+        s      = s1[k]
+
+        cols = seasonal_startcol:(seasonal_startcol + p_seas - 1)
+
+        trans_AR_seas = transform_theta(
+            SAR_res[1][:, cols, :],
+            ztrans = ztrans,
+            negative_signs = true
+        )
+
+        for j in 1:p_seas
+            summarize_and_plot_t(
+                expand_grouped_states(
+                    trans_AR_seas[:, j:j, :],
+                    nPerGroup_plot,
+                    T_group
+                );
+                ylim = (-2, 2),
+                prefix = latexstring("\\Phi_{$j,t}^{($s)}"),
+                #true_phi = Phi,
+                xindex = time_ind,
+                xticks = xticks_custom
+            )
+
+                maybe_save_plot("Phi_$(j)_s$(s).pdf")
+        end
+
+        seasonal_startcol += p_seas
+    end
+
+    
 elseif model_type == :SMA
 
     # ======================================================
@@ -264,7 +197,7 @@ elseif model_type == :SMA
         summarize_and_plot_t(
             expand_grouped_states(
                 trans_MA_reg[:, j:j, :],
-                nPerGroup,
+                nPerGroup_plot,
                 T
             );
             ylim = (-2, 2),
@@ -294,7 +227,7 @@ elseif model_type == :SMA
             summarize_and_plot_t(
                 expand_grouped_states(
                     trans_MA_seas[:, j:j, :],
-                    nPerGroup,
+                    nPerGroup_plot,
                     T
                 );
                 ylim = (-2, 2),
@@ -337,7 +270,7 @@ elseif model_type == :SARMA
         summarize_and_plot_t(
             expand_grouped_states(
                 trans_AR_reg[:, j:j, :],
-                nPerGroup,
+                nPerGroup_plot,
                 T
             );
             ylim = (-2, 2),
@@ -370,7 +303,7 @@ elseif model_type == :SARMA
             summarize_and_plot_t(
                 expand_grouped_states(
                     trans_AR_seas[:, j:j, :],
-                    nPerGroup,
+                    nPerGroup_plot,
                     T
                 );
                 ylim = (-2, 2),
@@ -409,7 +342,7 @@ elseif model_type == :SARMA
         summarize_and_plot_t(
             expand_grouped_states(
                 trans_MA_reg[:, j:j, :],
-                nPerGroup,
+                nPerGroup_plot,
                 T
             );
             ylim = (-2, 2),
@@ -442,7 +375,7 @@ elseif model_type == :SARMA
             summarize_and_plot_t(
                 expand_grouped_states(
                     trans_MA_seas[:, j:j, :],
-                    nPerGroup,
+                    nPerGroup_plot,
                     T
                 );
                 ylim = (-2, 2),
@@ -460,7 +393,6 @@ end
 # ==========================================================
 # MEASUREMENT VOLATILITY σ_{e,t}
 # ==========================================================
-
 if obs_var_type in (:SV, :SVDSP)
 
     sd_meas = reshape(
@@ -470,16 +402,34 @@ if obs_var_type in (:SV, :SVDSP)
         size(SAR_res[3], 2)
     )
 
-    sd = 1
-
     summarize_and_plot_t(
-        sd_meas .* sd ./ sqrt(nPerGroup);
+        sd_meas .* sd ;
         ylim = (0, 0.1),
         prefix = L"\sigma_{e,t}",
-        #true_phi = true_sd
-        #xindex = time_group,
-        #xticks = nothing
+        xindex = 1:T_group
+        #xticks = nothing  
     )
+
+elseif obs_var_type == :StudentT
+
+    σ_student_post = SAR_res[3]
+    λ_student_post = SAR_res[9]
+
+    # Reconstruct conditional measurement SD
+    sd_meas = reshape(σ_student_post, 1, :) ./sqrt.(λ_student_post)
+
+    sd_meas = reshape(sd_meas,
+        size(sd_meas, 1),
+        1,
+        size(sd_meas, 2)
+    )
+
+    summarize_and_plot_t(
+        sd_meas .* sd;
+        ylim = (0, 0.8),
+        prefix = L"\sigma_{e,t}",
+        xindex = 1:T)
+        #xticks = xticks_custom)
 
 elseif obs_var_type == :static
 
@@ -552,7 +502,7 @@ elseif model_type == :SARMA
     # ------------------------------------------------------
 
     start1 = 200
-    indx   = T_all
+    indx   = T
 
     summarize_and_plot_t(
         SAR_res[4][start1:indx, :, :];
@@ -584,4 +534,3 @@ end
 
 # histogram(SAR_res[5][1, :])
 # histogram(SAR_res[4][3, :])
-

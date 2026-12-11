@@ -48,6 +48,23 @@ end
 function build_z!(zprev::Vector{Float64}, zcurr::Vector{Float64},
                   H::AbstractVector{<:Real}, ξ::AbstractVector{<:Real}, μ::Real)
     T = length(H)
+
+    if length(zprev) != T - 1 || length(zcurr) != T - 1
+
+        @show T
+        @show length(H)
+        @show length(ξ)
+        @show length(zprev)
+        @show length(zcurr)
+
+        error("Incorrect DSP buffer dimensions.")
+
+    end
+
+    @assert length(ξ) == T
+    @assert length(zprev) == T - 1
+    @assert length(zcurr) == T - 1
+    
     @inbounds for t in 2:T
         s = sqrt(float(ξ[t]))
         zprev[t-1] = s * (float(H[t-1]) - μ)
@@ -57,28 +74,31 @@ function build_z!(zprev::Vector{Float64}, zcurr::Vector{Float64},
 end
 
 # --- grouped log-likelihood for original phi (uses phi^g + sigma2 * c_g(phi)^2 ) ---
-@inline function loglik_phi_grouped(zprev::Vector{Float64},
-                                    zcurr::Vector{Float64},
-                                    phi::Float64,
-                                    g::Int,
-                                    sigma2::Float64)
+@inline function loglik_phi_grouped(
+    zprev::Vector{Float64},
+    zcurr::Vector{Float64},
+    phi::Float64,
+    g::Int,
+    sigma2::Float64
+)
     if abs(phi) >= 1.0
         return -Inf
     end
-    phig = (g == 1) ? phi : phi^g
-    cg   = (g == 1) ? 1.0 : cg_sum(phi, g)
-
-    sigma2g = sigma2 * (cg * cg)
+    # Effective grouped persistence
+    phig = phi^g
+    # Independent fine-scale shocks
+    scale_g = grouped_Z_scale(phi, g)
+    # Effective grouped innovation variance parameter
+    sigma2g = sigma2 * scale_g^2
     if !(sigma2g > 0.0) || !isfinite(sigma2g)
         return -Inf
     end
-
     invσ2 = 1.0 / sigma2g
     cst   = -0.5 * log(2π * sigma2g)
-
     ll = 0.0
     @inbounds @simd for i in eachindex(zcurr)
         r = zcurr[i] - phig * zprev[i]
+
         ll += cst - 0.5 * r*r * invσ2
     end
     return ll
@@ -311,29 +331,24 @@ function update_dsp_grouped!(
         )
 
         # ==================================================
-        # Update ORIGINAL phi using grouped likelihood
+        # Update ORIGINAL phi using bounded slice sampling
         # ==================================================
-        build_z!(
-            zprev_buf,
-            zcurr_buf,
-            H[:, k],
-            ξ[:, k],
-            μ[k]
-        )
 
-        ϕ_new, acc = Updateϕ_grouped_MH!(
-            phi_k,
-            zprev_buf,
-            zcurr_buf,
-            float(σ²ₙ[k]),
-            float(ϕ₀),
-            float(κ₀);
-            g = g,
-            proposal_sd = float(prop_sd_phi[k])
+        ϕ[k] = slice_sample_bounded(
+            phi -> logpost_phi_grouped(
+                phi,
+                H[:, k],
+                ξ[:, k],
+                μ[k],
+                σ²ₙ[k],
+                ϕ₀,
+                κ₀,
+                g
+            ),
+            phi_k;
+            lower = -0.999,
+            upper = 0.999
         )
-
-        ϕ[k] = ϕ_new
-        acc_phi[k] += acc ? 1 : 0
 
         # ==================================================
         # IMPORTANT:
@@ -707,7 +722,7 @@ end
 
 ScaledInverseChiSq(ν,τ²) = InverseGamma(ν/2,ν*τ²/2)
 
-function UpdateErrorVolatility_grouped!(
+function UpdateErrorVolatility_grouped_old!(
     residuals,           # ORIGINAL scale residuals (length T_all)
     h̄, ξ̄, ϕ̄, μ̄, σ̄²ₙ,
     ϕ̄₀, κ̄₀, m̄₀, σ̄₀, ν̄₀, ψ̄₀,
@@ -806,16 +821,20 @@ function UpdateErrorVolatility_grouped!(
     return h̄, ϕ̄, μ̄, σ̄²ₙ
 end
 
+
 function expand_sigma_grouped!(
     σ_full::AbstractMatrix,
     σ_group::Vector{Float64},
     l::Int,
-    T_all::Int
+    T_all::Int;
+    divide_by_sqrt_group::Bool = true
 )
-    inv_sqrt_l = 1.0 / sqrt(l)
+
+    scale = divide_by_sqrt_group ? 1.0 / sqrt(l) : 1.0
 
     @inbounds for b in eachindex(σ_group)
-        val = σ_group[b] * inv_sqrt_l
+
+        val = σ_group[b] * scale
 
         t0 = (b-1)*l + 1
         t1 = min(b*l, T_all)
@@ -823,9 +842,100 @@ function expand_sigma_grouped!(
         @simd for t in t0:t1
             σ_full[t] = val
         end
+
     end
 
     return σ_full
 end
-
 ### Update SVDSP
+
+
+
+function slice_sample_bounded(
+    logπ,
+    θ_curr;
+    lower = -0.999,
+    upper = 0.999
+)
+
+    @assert lower < θ_curr < upper
+
+    logπ_curr = logπ(θ_curr)
+
+    @assert isfinite(logπ_curr)
+
+    log_u = logπ_curr - randexp()
+
+    L, R = lower, upper
+
+    while true
+
+        θ_prop = L + rand() * (R - L)
+
+        if logπ(θ_prop) >= log_u
+            return θ_prop
+        end
+
+        if θ_prop < θ_curr
+            L = θ_prop
+        else
+            R = θ_prop
+        end
+
+    end
+
+end
+
+
+function logpost_phi_grouped(
+    phi::Float64,
+    H::AbstractVector,
+    ξ::AbstractVector,
+    μ::Real,
+    sigma2::Real,
+    phi0::Real,
+    kappa0::Real,
+    g::Int
+)
+
+    abs(phi) < 1.0 || return -Inf
+
+    T = length(H)
+
+    phi_eff = phi^g
+
+    scale_g = grouped_Z_scale(phi, g)
+    sigma2_eff = sigma2 * scale_g^2
+
+    if !isfinite(sigma2_eff) || sigma2_eff <= 0.0
+        return -Inf
+    end
+
+    # --------------------------------------------------
+    # Initial-state contribution
+    # --------------------------------------------------
+
+    sumsq = ξ[1] * (H[1] - μ)^2
+
+    # --------------------------------------------------
+    # Transition contributions
+    # --------------------------------------------------
+
+    @inbounds for t in 2:T
+
+        r = (H[t] - μ) -
+            phi_eff * (H[t-1] - μ)
+
+        sumsq += ξ[t] * r^2
+
+    end
+
+    loglik = -0.5 * T * log(sigma2_eff) -
+             0.5 * sumsq / sigma2_eff
+
+    # Prior on ORIGINAL-frequency phi
+    logprior = logpdf(Normal(phi0, kappa0), phi)
+
+    return loglik + logprior
+
+end

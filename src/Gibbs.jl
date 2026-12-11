@@ -113,6 +113,15 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     cache_ma, cache_ar, ztrans,updateσₙ, nMixComp, α, β, ϕ̄₀, κ̄₀, m̄₀, σ̄₀, ν̄₀, ψ̄₀,
     ϕ̄v, μ̄v, σ̄²ₙ,intercept_dynamics, T_use = modelSettings
 
+    # Optional seasonal measurement volatility
+    seasonal_SV = get(modelSettings, :seasonal_SV, false)
+    period_SV   = get(modelSettings, :period_SV, 364)
+    K_SV        = seasonal_SV ? get(modelSettings, :K_SV, 1) : 0
+    σ₀_SV_fourier = get(modelSettings, :σ₀_SV_fourier, 1.0)
+
+    @assert !seasonal_SV || obs_var_type in (:SV, :SVDSP)
+    @assert K_SV >= 0
+
     STATIC_INTERCEPT = INTERCEPT && intercept_dynamics === :static
     NO_LEVEL_INNOV = INTERCEPT && intercept_dynamics in (:ll, :static)
     nInnov = nLags - Int(NO_LEVEL_INNOV)
@@ -120,8 +129,8 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     if STATIC_INTERCEPT
         @assert scaling == :none "Static intercept with Fisher scaling not yet implemented."
         @assert model_type == :SAR "Static intercept currently supported only for SAR."
-        @assert nPerGroup == 1 "Test static intercept first with ungrouped states."
     end
+
     # ==================================================
     # Thinning
     # ==================================================
@@ -144,6 +153,24 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     # Derived dimensions
     # ==================================================
     T_all = T * nPerGroup
+
+    # ==================================================
+    # Seasonal measurement volatility
+    # ==================================================
+    F_sv = build_sv_fourier(T_all, period_SV, K_SV)
+
+    γ_sv = zeros(Float64, 2*K_SV)
+    f_sv = zeros(Float64, T_all)
+
+    residuals_sv = zeros(Float64, T_all)
+    h_sv_expanded = zeros(Float64, T_all)
+
+    @show seasonal_SV
+    @show period_SV
+    @show K_SV
+    @show size(F_sv)
+    @show length(γ_sv)
+    @show length(f_sv)
 
     # startcol is now automatic and consistent everywhere
     startcol = 1 + nInterceptStates
@@ -177,11 +204,14 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
         σ²_student, λ_student, σₑ =
             init_student_t_noise(σₑ, T_all)
 
-        # Initialise the last two observations as potential outliers
-        λ_student[end-1:end] .= 0.0001
+        # Neutral initial local precisions
+        λ_student .= 1.0
 
-        # Reconstruct conditional measurement standard deviations
-        σₑ .= reshape(sqrt.(σ²_student ./ λ_student), :, 1)
+        # Conditional measurement standard deviations
+        σₑ .= reshape(
+            sqrt.(σ²_student ./ λ_student),
+            :, 1
+        )
 
     end
 
@@ -396,6 +426,10 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
         σ̄²ₙpost = zeros(T_sv, nThin)
         h̃post = zeros(T_sv, nThin)
 
+        # Seasonal measurement volatility posterior
+        γ_sv_post = zeros(Float64, 2*K_SV, nThin)
+        h_sv_terminal_post = zeros(Float64, nThin)
+
         ########################################################
         # Original-scale and grouped standard deviations
         ########################################################
@@ -427,8 +461,16 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     # DSP buffers
     # ==================================================
 
-    zprev_buf = zeros(T)
-    zcurr_buf = zeros(T)
+    zprev_buf = zeros(T - 1)
+    zcurr_buf = zeros(T - 1)
+
+    zprev_buf = zeros(T - 1)
+    zcurr_buf = zeros(T - 1)
+
+    @show T
+    @show length(zprev_buf)
+    @show length(zcurr_buf)
+
     prop_sd_phi = fill(0.05, nInnov)
     acc_phi     = zeros(Int, nInnov)
 
@@ -950,17 +992,18 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
         # Observation-volatility parameters
         # --------------------------------------------------
 
-        if obs_var_type == :SV
-            μ̃post[:, thin_idx]   .= μ̄v
-            ϕ̃post[:, thin_idx]   .= ϕ̄v
-            σ̄²ₙpost[:, thin_idx] .= σ̄²ₙ
-
+      if obs_var_type == :SV
+        μ̃post[:, thin_idx]   .= μ̄v
+        ϕ̃post[:, thin_idx]   .= ϕ̄v
+        σ̄²ₙpost[:, thin_idx] .= σ̄²ₙ
+        if seasonal_SV
+            γ_sv_post[:, thin_idx] .= γ_sv
+            h_sv_terminal_post[thin_idx] = h̄[end]
+        end
         elseif obs_var_type == :SVDSP
-
             h̃post[:, thin_idx] .= h̄
             μ̃post[:, thin_idx] .= μ̄v
             ϕ̃post[:, thin_idx] .= ϕ̄v
-
         end
 
         # --------------------------------------------------
@@ -983,6 +1026,8 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
     else
         omega = diff(state, dims=1)
     end
+
+    @assert size(omega, 2) == nInnov
 
     # --------------------------------------------------
     # Standardize state innovations by Fisher scaling
@@ -1564,34 +1609,45 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
 
     if obs_var_type == :SV
 
-        if nPerGroup > 1
-
-            h̄, ϕ̄v, μ̄v, σ̄²ₙ = UpdateErrorVolatility_grouped!(
-                residuals,           # ORIGINAL scale residuals (length T_all)
-                h̄, ξ̄, ϕ̄v, μ̄v, σ̄²ₙ,
+        # 1. Update stochastic log-volatility
+        h̄, ϕ̄v, μ̄v, σ̄²ₙ =
+            UpdateErrorVolatility_Gaussian_grouped!(
+                residuals,
+                h̄, ϕ̄v, μ̄v, σ̄²ₙ,
                 ϕ̄₀, κ̄₀, m̄₀, σ̄₀, ν̄₀, ψ̄₀,
                 mixLogχ²₁, m, v;
                 g = nPerGroup,
+                offsetSV = eps(),
+                f_sv = seasonal_SV ? f_sv : nothing
+            )
+
+        if seasonal_SV
+
+            # 2. Sample seasonal Fourier coefficients
+            update_sv_seasonality!(
+                γ_sv, residuals, h̄,
+                F_sv, mixLogχ²₁, m, v;
+                g = nPerGroup,
+                prior_sd = σ₀_SV_fourier,
                 offsetSV = eps()
             )
 
-            σₑ_g = exp.(h̄ ./ 2)
-            expand_sigma_grouped!(σₑ, σₑ_g, nPerGroup, T_all)
+            # 3. Recompute seasonal log-variance
+            compute_sv_seasonality!(f_sv, F_sv, γ_sv)
+
+            # 4. Reconstruct total measurement SD
+            expand_seasonal_sv_sd!(
+                σₑ, h̄, f_sv, nPerGroup
+            )
 
         else
 
-            h̄, ϕ̄v, μ̄v, σ̄²ₙ =
-                UpdateErrorVolatility(
-                    residuals, h̄, ξ̄, ϕ̄v, μ̄v, σ̄²ₙ,
-                    ϕ̄₀, κ̄₀, log(σ0^2), σ̄₀, ν̄₀, ψ̄₀,
-                    mixLogχ²₁, m, v;
-                    offsetSV = eps()
-                )
+            # Ordinary Gaussian SV — unchanged
+            expand_gaussian_sv_sd!(
+                σₑ, h̄, nPerGroup
+            )
 
-            #σₑ = vec(reshape(exp.(h̄ ./ 2), :, 1)[pre_length+1:end, :])
-            σₑ = reshape(exp.(h̄ ./ 2), :, 1)
         end
-
 
     elseif obs_var_type == :SVDSP
 
@@ -1619,16 +1675,9 @@ function GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSett
                 ####################################################
 
                 @inbounds for b in 1:T
-
                     σₑ_g[b] = exp(hstar[b + 1] / 2)
-
                 end
-
-                ####################################################
-                # Expand to original observation scale
-                ####################################################
-
-                expand_sigma_grouped!(σₑ,σₑ_g,nPerGroup,T_all)
+                expand_sigma_grouped!(σₑ, σₑ_g, nPerGroup, T_all;divide_by_sqrt_group = false)
 
             else
 
@@ -2115,6 +2164,9 @@ function kalmanfilter_update_IEKF_seq!(
         # Jacobian
         # -------------------------------------------------
         jacobian_C_fast!(C̄,reg_terms,Jg,μ̄,Cargs,cache,INTERCEPT=INTERCEPT,ztrans=ztrans,startcol=startcol,negative_signs=negative_signs)
+        if INTERCEPT
+            @assert all(C̄[:, 1] .== 1.0)
+        end
 
         # --------------------------------------------------
         # residuals: y − h(μ̄)

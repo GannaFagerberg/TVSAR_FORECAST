@@ -29,17 +29,39 @@ function update_student_t_precisions!(
 
     shape = (ν + 1) / 2
 
+    #for t in 1:length(λ)
+        #rate = (ν + residuals[t]^2 / σ²) / 2
+        #@assert isfinite(rate) && rate > 0
+        #λ[t] = rand(rng, Gamma(shape, inv(rate)))
+        #@assert isfinite(λ[t]) && λ[t] > 0
+    #end
+
     for t in 1:length(λ)
 
-        rate = (ν + residuals[t]^2 / σ²) / 2
+    rate = (ν + residuals[t]^2 / σ²) / 2
 
-        @assert isfinite(rate) && rate > 0
+    if !isfinite(rate) || rate <= 0
 
-        λ[t] = rand(rng, Gamma(shape, inv(rate)))
+        @show t
+        @show ν
+        @show σ²
+        @show residuals[t]
+        @show residuals[t]^2
+        @show residuals[t]^2 / σ²
+        @show extrema(residuals)
+        @show extrema(λ)
+        @show rate
 
-        @assert isfinite(λ[t]) && λ[t] > 0
-
+        error("Invalid Student-t posterior rate.")
     end
+
+    @assert isfinite(rate) && rate > 0
+
+    λ[t] = rand(rng, Gamma(shape, inv(rate)))
+
+    @assert isfinite(λ[t]) && λ[t] > 0
+
+end
 
     return λ
 end

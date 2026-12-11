@@ -143,12 +143,14 @@ SAR_conditional = model_type == :SAR ? false : false
 obs_var_type   = :SV # :SV, :SVDSP, :static,  :StudentT
 state_var_type = :DSP  # :DSP, :static
 
+df_student = 1.0
+
 INTERCEPT = true
-intercept_dynamics = :static #:rw, :Ll
+intercept_dynamics = :rw #:rw, :ll, :static
 
 startcol = INTERCEPT ? (intercept_dynamics == :ll ? 3 : 2) : 1
 
-nPerGroup = 1
+nPerGroup = 5
 
 use_fourier = false # have nor embedded here yet
 #scaled      = true
@@ -392,155 +394,83 @@ if fisher_informed_prior_to
     @assert isposdef(Σ₀)
     @assert maximum(diag(Σ₀)) <= max_sd^2 + 1e-12
 end
-
 priorSettings = (
-            ϕ₀ = 0.5,                 # Prior mean for ϕ
-            κ₀ = 0.3,                 # Prior std for ϕ ~ N(ϕ₀, κ₀²)
+    # DSP priors
+    ϕ₀ = 0.5, κ₀ = 0.3,
+    m₀ = -15.0 + log(nPerGroup), σ₀ = 3.0,
+    ν₀ = 3.0, ψ₀ = 1.0,
 
-            m₀ = -15.0 + log(nPerGroup),                 # Prior mean for μ
-            σ₀ = 3.0,                 # Prior std for μ ~ N(m₀, σ₀²)
+    # Initial state
+    μ₀ = μ₀, Σ₀ = Σ₀,
 
-            ν₀ = 3.0,                # Prior df for σ²ₙ
-            ψ₀ = 1.0,                # Prior scale for σ²ₙ
+    # Observation noise
+    σₑ = fill(σ0, T),
+    alpha_sigma = alpha_sigma, beta_sigma = beta_sigma,
+    alpha_sigma_hat = alpha_sigma_hat,
 
-            μ₀ = μ₀,                 # Prior mean for initial state
-            Σ₀ = Σ₀,                 # Prior covariance for initial state
+    # UKF / IEKF and data transformation
+    α_ukf = 1e-3, β_ukf = 2.0, κ_ukf = 0,
+    x_mean = train_mean, sd = sd
+)
 
-            # --------------------------------------------------
-            # Observation noise
-            # --------------------------------------------------
-            σₑ  = fill(σ0, T),
-
-            alpha_sigma     = alpha_sigma,
-            beta_sigma      = beta_sigma,
-            alpha_sigma_hat = alpha_sigma_hat,
-
-            # --------------------------------------------------
-            # UKF / IEKF parameters
-            # --------------------------------------------------
-            α_ukf = 1e-3,
-            β_ukf = 2.0,
-            κ_ukf = 0,
-            x_mean = train_mean,
-            sd = sd
-        )
-
-        
 modelSettings = (
-            
-            # --------------------------------------------------
-            # Structure
-            # --------------------------------------------------
-            
-            nPerGroup  = nPerGroup,
+    # Model structure
+    nPerGroup = nPerGroup,
+    s1 = s1, p1 = p1, s2 = s2, p2 = p2,
+    p_max = p_max, nLags = nLags,
+    iterations = num_iters,
 
-            s1 = s1,
-            p1 = p1,
-            s2 = s2,
-            p2 = p2,
+    # Measurement equation
+    Cargs = Cargs_g, Z = Z,
+    activeLags_ma = activeLags_ma, activeLags_ar = activeLags_ar,
+    cache_ma = cache_ma, cache_ar = cache_ar,
+    ztrans = ztrans,
 
-            p_max = p_max,
-            nLags = nLags,
+    # DSP / mixture settings
+    updateσₙ = false, nMixComp = 10,
+    α = 0.5, β = 0.5,
 
-            iterations = num_iters,
-            
-            # --------------------------------------------------
-            # Measurement equation
-            # --------------------------------------------------
-        
-            #C  = C_fun3,
-            #∂C = derivC_fun3,
+    # SV / SVDSP priors
+    ϕ̄₀ = 0.5, κ̄₀ = 0.3,
+    m̄₀ = obs_var_type == :SV ? -15.0 : -15.0 + log(nPerGroup),
+    σ̄₀ = 3.0,
+    ν̄₀ = 3.0,
+    ψ̄₀ = obs_var_type == :SV ? 0.5 : 1.0,
 
-            Cargs = Cargs_g,
-            Z     = Z,
+    # SV / SVDSP initialization
+    ϕ̄ = 0.5,
+    μ̄ = obs_var_type == :SV ? -15.0 : -15.0 + log(nPerGroup),
+    σ̄²ₙ = obs_var_type == :SV ? 0.25 : 1.0,
 
-            activeLags_ma=activeLags_ma,
-            activeLags_ar=activeLags_ar,
+    # Intercept and MA presample
+    intercept_dynamics = intercept_dynamics,
+    T_use = 2*p_max[2]
+)
 
-            cache_ma = cache_ma,
-            cache_ar = cache_ar,
+algoSettings = (
+    # MCMC control
+    nBurn = nBurn, nIter = nIter + nBurn,
 
-            ztrans=ztrans,
+    # Model specification
+    INTERCEPT = INTERCEPT,
+    resid_label = iterated, method_label = Symbol(kf_method),
+    model_type = model_type, SAR_conditional = SAR_conditional,
+    obs_var_type = obs_var_type,       # :SV, :SVDSP, :StudentT, :static
+    state_var_type = state_var_type,   # :DSP, :static
 
-            # --------------------------------------------------
-            # DSP / mixture settings
-            # --------------------------------------------------
-            updateσₙ = false,
-            nMixComp = 10,
+    # Regressors and stationarity
+    ma_regressor_type = :median_freeze,
+    clipped_partials = clipped_partials, p_threshold = p_threshold,
+    presample_AR = :posterior, presample_MA = :posterior,
 
-            α = 0.5,
-            β = 0.5,
+    # State innovation scaling
+    scaling = :none,                  # :full, :diagonal, :none
+    FisherInfo = nothing, normalization = false,
+    fixed_scaling = true, nCalibScale = nothing,
 
-            # --------------------------------------------------
-            # Stochastic volatility (SV / DSP)
-            # --------------------------------------------------
-            ϕ̄₀ = 0.5,
-            κ̄₀ = 0.3,
-
-            m̄₀ = -15,
-            σ̄₀ = 3,
-
-            ν̄₀ = 3,
-            ψ̄₀ = 1.0,
-
-            ϕ̄  = 0.5,
-            μ̄  = -15.0,
-            σ̄²ₙ = 1.0,
-
-            # --------------------------------------------------
-            # Indexing
-            # --------------------------------------------------
-            intercept_dynamics=intercept_dynamics,
-
-            # --------------------------------------------------
-            # MA presample window
-            # --------------------------------------------------
-            T_use = 2*p_max[2],
-            #T_use = p_max[2]+1,
-            #use_fourier = true
-        )
-
-
-        
-        algoSettings = (
-            # --------------------------------------------------
-            # MCMC control
-            # --------------------------------------------------
-            nBurn = nBurn,
-            nIter = nIter + nBurn,
-
-            # --------------------------------------------------
-            # Model switches
-            # --------------------------------------------------
-            INTERCEPT = INTERCEPT,
-
-            resid_label = iterated,
-            method_label = Symbol(kf_method),
-
-            model_type = model_type,
-            
-            SAR_conditional = SAR_conditional,
-
-            obs_var_type   = obs_var_type ,     # :SV, :SVDSP, :static
-            state_var_type = state_var_type ,    # :DSP, :static
-
-            ma_regressor_type = :median_freeze, #:current # :current
-            
-            clipped_partials = clipped_partials,
-            p_threshold      = p_threshold,
-
-            presample_AR = :posterior, # :posterior :recursive
-            presample_MA = :posterior ,# :posterior :simple
-            
-            scaling       =:none,       # Scaling of state innov, can be :full, :diagonal or :none
-            FisherInfo    = nothing,    # Scaling for the state
-            normalization = false,
-            fixed_scaling = true,
-            nCalibScale   = nothing,
-            freeze_iter   = 1000,
-            thin_factor = 10
-            )
-        
+    # Adaptation and thinning
+    freeze_iter = 1000, thin_factor = 10
+)
 nCalibScale = 1000
 scaling     = :none
 #scaling    = :diag
@@ -567,10 +497,10 @@ algoSettings = (;algoSettings...,scaling = scaling,FisherInfo = FisherInfo,nCali
 ### CHANGE THE CODES SO THAT I SWITCH BETWEEN MA AND AR in CACHE
 
 t_st = time()
-Random.seed!(11)
+Random.seed!(111)
 elapsed = @elapsed begin
 SAR_res = GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSettings; save_filtering = false,
-        ν_student = 0.0)
+        ν_student = df_student)
 end
 println("Elapsed: ", elapsed / 60, " mins")
 

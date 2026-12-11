@@ -228,12 +228,16 @@ end
 # FORECAST SIMULATION
 ############################################################
 
+σₑₜpost_test = fill(median(σₑₜpost),length(σₑₜpost))
+
 t_st = time()
 
 yPreds, LPS_est, AE = PredLocalMultiSAR_SV_gr(
     nPredPerIter, y_test_centered, zₜall_orig,
     p1, season, statTrans,
-    θₜpost, Hₜpost, ϕpost, σ²ₙpost, μpost, σₑₜpost,
+    θₜpost, Hₜpost, ϕpost, σ²ₙpost, μpost, 
+    σₑₜpost,
+    #σₑₜpost_test,
     ϕ̃post, μ̃post, h̃post, σ̄²ₙpost, forecastHorizons;
 
     state_var_type=state_var_type,

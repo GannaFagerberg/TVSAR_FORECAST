@@ -294,8 +294,8 @@ function update_dsp_sv_h_grouped(
     # Workspace for grouped persistence update
     ########################################################
 
-    zprev_buf = zeros(T)
-    zcurr_buf = zeros(T)
+    zprev_buf = zeros(T - 1)
+    zcurr_buf = zeros(T - 1)
 
     prop_sd_phi = [Float64(prop_sd)]
     acc_phi     = zeros(Int, 1)

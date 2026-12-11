@@ -43,6 +43,13 @@ function PredLocalMultiSAR_SV_gr(
     δ_sv::Float64 = 0.0,
     ν_student::Float64 = 5.0
 )
+
+    @show H_freeze
+    @show STATE_fixed
+    @show SV_freeze
+    @show INTERCEPT_freeze
+    @show g_fc
+
     ########################################################
     # 1. Dimensions and validation
     ########################################################
@@ -166,13 +173,17 @@ function PredLocalMultiSAR_SV_gr(
         ####################################################
         σₑₜ = σₑₜpost[i]
         # Standard stochastic volatility
+        
         if obs_var_type == :SV && !SV_freeze
             h̃ = 2.0 * log(σₑₜpost[i])
             μ̃ = μ̃post[i]
-            # Already converted to forecasting scale
-            ϕ̃ = ϕ̃post[i]
-            # Already converted to forecasting scale
-            σ̄²ₙ = σ̄²ₙpost[i]
+            # Original-frequency persistence
+            phi_sv = ϕ̃post[i]
+            # Effective forecasting persistence
+            ϕ̃ = phi_sv^g_fc
+            # Effective forecasting innovation variance
+            σ̄²ₙ = σ̄²ₙpost[i] *gaussian_sv_group_factor(phi_sv, g_fc)
+
         # DSP stochastic volatility
         elseif obs_var_type == :SVDSP && !SV_freeze
             # Log measurement variance
@@ -895,14 +906,7 @@ function PredLocalMultiSAR_SV_gr_without_t(
                 ############################################
 
                 if obs_var_type == :SV
-
-                    # ϕ̃ and σ̄²ₙ must already be on the
-                    # forecasting transition scale.
-
-                    h̃ = μ̃ +
-                         ϕ̃ * (h̃ - μ̃) +
-                         sqrt(σ̄²ₙ) * randn()
-
+                    h̃ = μ̃ +ϕ̃ * (h̃ - μ̃) +sqrt(σ̄²ₙ) * randn()
                     σₑₜ = true_f(h̃ / 2)
 
                 ############################################

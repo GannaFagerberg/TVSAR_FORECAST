@@ -165,8 +165,8 @@ export GroupedSVDSPWorkspace,
        UpdateErrorVolatility_DSP_grouped
 
 include("MeasurementNoiseStudentT.jl")
-
-
+include("GroupedGaussianSV.jl")
+include("SeasonalSV.jl")
 
 end # module TVSAR_FORECAST
 

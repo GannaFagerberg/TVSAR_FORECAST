@@ -30,13 +30,10 @@ using Statistics
 # Data
 ############################################################
 
-#x = x_detrend
-x = x_data[8:end]
+x = x_data[end-2339:end]
 T = length(x)
-# plot(x)
-# T /(30)
-#120*30 * 24
-#
+# T /90
+
 ############################################################
 # Model Specification
 ############################################################
@@ -48,31 +45,29 @@ model_type  = :SAR
 SAR_conditional = model_type == :SAR ? false : false
 
 # Variance specification
-obs_var_type   = :static   # :SV, :SVDSP, :static
-state_var_type = :DSP       # :DSP, :static
+obs_var_type   = :SV   # :SV, :SVDSP, :static, :StudentT
+
+### If seas noise
+seasonal_SV = true
+period_SV   = 364
+K_SV        = seasonal_SV ? 1 : 0
+σ₀_SV_fourier = 1.0
+
+state_var_type = :DSP  # :DSP, :static
 
 INTERCEPT = true
-#nPerGroup = 24*30
-#nPerGroup = 1
-nPerGroup  = 30
-#T/nPerGroup
+intercept_dynamics =  :rw #:rw, :ll, :static
+startcol = INTERCEPT ? (intercept_dynamics == :ll ? 3 : 2) : 1
+df_student = 3.0
+
+nPerGroup  = 60
+#T/90
 
 use_fourier = false # have nor embedded here yet
 scaled      = false
 
-fisher_informed_prior_to = false
-
-############################################################
-# Intercept Dynamics and Starting column
-############################################################
-
-if INTERCEPT
-    intercept_dynamics = :rw   # :ll also possible, but here RW is used as usual
-else
-    intercept_dynamics = nothing
-end
-
-startcol = INTERCEPT ? (intercept_dynamics == :ll ? 3 : 2) : 1
+#fisher_informed_prior_to = false
+fisher_informed_prior_to = false # maybe stabler tarjetories
 
 ############################################################
 #  Model specification, etc
@@ -93,8 +88,8 @@ elseif model_type == :SARMA
 
 elseif model_type == :SAR
 
-    season = s1 = s2 = [1, 7, 365]
-    p      = p1 = p2 = [2, 2, 1]
+    season = s1 = s2 = [1, 7, 364]
+    p      = p1 = p2 = [3, 2, 1]
     pFit   = sum(p1)
 
 else
@@ -105,35 +100,17 @@ end
 nLags = pFit + (INTERCEPT ? (intercept_dynamics == :ll ? 2 : 1) : 0)
 
 # Total number of lags in all AR and MA polynomials
-p_max = [
-    sum(p1 .* s1),
-    sum(p2 .* s2)
-]
+p_max = [sum(p1 .* s1), sum(p2 .* s2)]
 
 ############################################################
 # Prior Parameters
 ############################################################
 
 if model_type in (:SARMA, :SMA)
-
-    fitted_model = Arima(
-        x,
-        order    = [5, 2, 5],
-        seasonal = [5, 1, 5]
-    )
-
+    fitted_model = Arima(x,order    = [5, 2, 5],seasonal = [5, 1, 5])
     residuals      = fitted_model[:residuals]
     resid_variance = fitted_model[:sigma2]
-
-    fitted_model = Arima(
-        x[1:100],
-        order = [2, 2, 5],
-        seasonal = [5, 1, 5],
-        include_mean = false,
-        include_drift = true,
-        include_constant = false
-    )
-
+    fitted_model = Arima(x[1:100],order = [2, 2, 5],seasonal = [5, 1, 5],include_mean = false,include_drift = true,include_constant = false)
     resid_variance = fitted_model[:sigma2]
     σ0 = sqrt(resid_variance)
 
@@ -150,17 +127,9 @@ elseif model_type == :SAR
 
     resid_variance = fitted_model[:sigma2]
     σ0 = sqrt(resid_variance)
-
-
 else
-
     error("model_type must be :SAR, :SMA, or :SARMA")
-
 end
-
-############################################################
-# Hyperparameters and Regressor Setup
-############################################################
 
 
 # ============================================================
@@ -168,26 +137,16 @@ end
 # ============================================================
 
 if model_type == :SARMA
-
     # MA regressors
-    init_errors = vcat(
-        fill(0.0, p_max[2]),
-        residuals
-    )
+    init_errors = vcat(fill(0.0, p_max[2]),residuals)
 
-    _, Z_ma, T = SetupARReg(
-        init_errors[:, 1],
-        p_max[2]
-    )
+    _, Z_ma, T = SetupARReg(init_errors[:, 1],p_max[2])
 
     # AR regressors
     init_y = fill(mean(x[1:50]), p_max[1])
     obs    = vcat(init_y, x)
 
-    Y, Z_ar, T = SetupARReg(
-        obs,
-        p_max[1]
-    )
+    Y, Z_ar, T = SetupARReg(obs,p_max[1])
 
     # Active lags
     activeLags_ar = FindActiveLagsMultiSAR(p1, s1)
@@ -205,81 +164,76 @@ elseif model_type == :SMA
     Y = x
 
     # Initialize MA errors
-    init_errors = vcat(
-        fill(median(Y), p_max[2]),
-        residuals
-    )
+    init_errors = vcat(fill(median(Y), p_max[2]),residuals)
 
     # Active MA lags and regressors
     activeLags_ma = FindActiveLagsMultiSAR(p2, s2)
 
-    _, Z, T = SetupARReg_active(
-        init_errors[:, 1],
-        activeLags_ma
-    )
+    _, Z, T = SetupARReg_active(init_errors[:, 1],activeLags_ma)
 
     activeLags_ar = activeLags_ma
     errors_reg    = init_errors
 
 
-elseif model_type == :SAR
+    elseif model_type == :SAR
 
-    # Initialize observations / presample values
-    if SAR_conditional
+        # Active AR lags
+        activeLags_ar = FindActiveLagsMultiSAR(p1, s1)
+        activeLags_ma = activeLags_ar
 
-        obs = vcat(
-            x[1:25],
-            x[26:end]
-        )
+        maxlag = maximum(activeLags_ar)
 
-    else
+        @assert maxlag == p_max[1]
 
-        init_y = fill(mean(x[1:50]), p_max[1])
-        obs    = vcat(init_y, x)
+        # --------------------------------------------------------
+        # Initialize observations / presample values
+        # --------------------------------------------------------
 
-    end
+        if SAR_conditional
 
-    # Active AR lags
-    activeLags_ar = FindActiveLagsMultiSAR(p1, s1)
-    activeLags_ma = activeLags_ar
+            # Condition on the first maxlag actual observations
+            obs = copy(x)
 
-    # Construct regressors
-    Y, Z, T = SetupARReg_active(
-        obs,
-        activeLags_ar
-    )
+        else
 
-    # Optional Fourier-adjusted regressors
-    if use_fourier
+            # Artificial presample observations
+            init_y = fill(mean(x[1:50]), maxlag)
 
-        init_f = fill(
-            mean(x[1:50]) - s_year[1],
-            p_max[1]
-        )
+            obs = vcat(init_y, x)
 
-        obs_f = vcat(
-            init_y,
-            x_data - s_year
-        )
+        end
 
-        _, Z, _ = SetupARReg_active(
-            obs_f,
-            activeLags_ar
-        )
-    end
+        # --------------------------------------------------------
+        # Construct regressors
+        # --------------------------------------------------------
 
+        Y, Z, T = SetupARReg_active(obs, activeLags_ar)
 
+        # --------------------------------------------------------
+        # Validate dimensions and alignment
+        # --------------------------------------------------------
+
+        Y_expected = SAR_conditional ? x[maxlag+1:end] : x
+
+        @assert length(Y) == length(Y_expected)
+        @assert Y ≈ Y_expected
+        @assert size(Z, 1) == length(Y)
+        @assert size(Z, 2) == length(activeLags_ar)
+        @assert T == length(Y)
+
+        @show activeLags_ar
+        @show maxlag
+        @show size(Y)
+        @show size(Z)
+        @show T
 else
-
     error("model_type must be :SAR, :SMA, or :SARMA")
-
 end
 
 
 # ============================================================
 # Posterior shape parameters
 # ============================================================
-
 
 alpha_sigma = 0.001
 beta_sigma  = 0.001
@@ -323,8 +277,8 @@ else
 end
 
 ### Settings
-nBurn = 10000
-nIter = 3000
+nBurn = 3000
+nIter = 10000
 
 ###############
 # FILTER TYPE
@@ -362,176 +316,108 @@ end
 # ============================================================
 
 if fisher_informed_prior_to
-    
     n_init = T
-
     priorparam_μ = mean(Y[1:n_init])
     n₀ = nPerGroup
-
     Z_init = @view Z[1:n_init, :]
+    μ₀, Σ₀ = prior_t0_gaussian(priorparam_μ,n₀,nLags,Z_init,σ0^2,cache_ar;INTERCEPT = INTERCEPT,startcol = startcol,ztrans = ztrans,negative_signs = true,FisherInfo_initial = FisherInfo_full_initial_gaussian)
+    max_sd = 0.3
+    sd₀ = sqrt.(diag(Σ₀))
+    scaling = min.(1.0, max_sd ./ sd₀)
+    D = Diagonal(scaling)
+    Σ₀ = Hermitian(D * Matrix(Σ₀) * D)
 
-    μ₀, Σ₀ = prior_t0_gaussian(
-        priorparam_μ,
-        n₀,
-        nLags,
-        Z_init,
-        σ0^2,
-        cache_ar;
-        INTERCEPT = INTERCEPT,
-        startcol = startcol,
-        ztrans = ztrans,
-        negative_signs = true,
-        FisherInfo_initial = FisherInfo_full_initial_gaussian
-    )
+    @show diag(Σ₀)
+    @show sqrt.(diag(Σ₀))
+    @show eigvals(Σ₀)
+    @show cond(Matrix(Σ₀))
+    @assert isposdef(Σ₀)
+    @assert maximum(diag(Σ₀)) <= max_sd^2 + 1e-12
 end
 
 priorSettings = (
-  
-            ϕ₀ = 0.5,                 # Prior mean for ϕ
-            κ₀ = 0.3,                 # Prior std for ϕ ~ N(ϕ₀, κ₀²)
+    # DSP priors
+    ϕ₀ = 0.5, κ₀ = 0.3,
+    m₀ = -15.0 + log(nPerGroup), σ₀ = 3.0,
+    ν₀ = 3.0, ψ₀ = 1.0,
 
-            m₀ = -15.0 + log(nPerGroup),                 # Prior mean for μ
-            σ₀ = 3.0,                 # Prior std for μ ~ N(m₀, σ₀²)
+    # Initial state
+    μ₀ = μ₀, Σ₀ = Σ₀,
 
-            ν₀ = 3.0,                # Prior df for σ²ₙ
-            ψ₀ = 1.0,                # Prior scale for σ²ₙ
+    # Observation noise
+    σₑ = fill(σ0, T),
+    alpha_sigma = alpha_sigma, beta_sigma = beta_sigma,
+    alpha_sigma_hat = alpha_sigma_hat,
 
-            μ₀ = μ₀,                 # Prior mean for initial state
-            Σ₀ = Σ₀,                 # Prior covariance for initial state
+    # UKF / IEKF and data transformation
+    α_ukf = 1e-3, β_ukf = 2.0, κ_ukf = 0,
+    x_mean = train_mean, sd = sd
+)
 
-            # --------------------------------------------------
-            # Observation noise
-            # --------------------------------------------------
-            σₑ  = fill(σ0, T),
-
-            alpha_sigma     = alpha_sigma,
-            beta_sigma      = beta_sigma,
-            alpha_sigma_hat = alpha_sigma_hat,
-
-            # --------------------------------------------------
-            # UKF / IEKF parameters
-            # --------------------------------------------------
-            α_ukf = 1e-3,
-            β_ukf = 2.0,
-            κ_ukf = 0,
-
-            x_mean = nothing,
-        )
-
-        
 modelSettings = (
-            
-            # --------------------------------------------------
-            # Structure
-            # --------------------------------------------------
-            
-            nPerGroup  = nPerGroup,
+    # Model structure
+    nPerGroup = nPerGroup,
+    s1 = s1, p1 = p1, s2 = s2, p2 = p2,
+    p_max = p_max, nLags = nLags,
+    iterations = num_iters,
 
-            s1 = s1,
-            p1 = p1,
-            s2 = s2,
-            p2 = p2,
+    # Measurement equation
+    Cargs = Cargs_g, Z = Z,
+    activeLags_ma = activeLags_ma, activeLags_ar = activeLags_ar,
+    cache_ma = cache_ma, cache_ar = cache_ar,
+    ztrans = ztrans,
 
-            p_max = p_max,
-            nLags = nLags,
+    # DSP / mixture settings
+    updateσₙ = false, nMixComp = 10,
+    α = 0.5, β = 0.5,
 
-            iterations = num_iters,
-            
-            # --------------------------------------------------
-            # Measurement equation
-            # --------------------------------------------------
-        
-            #C  = C_fun3,
-            #∂C = derivC_fun3,
+    # SV / SVDSP priors
+    ϕ̄₀ = 0.5, κ̄₀ = 0.3,
+    m̄₀ = obs_var_type == :SV ? -15.0 : -15.0 + log(nPerGroup),
+    σ̄₀ = 3.0,
+    ν̄₀ = 3.0,
+    ψ̄₀ = obs_var_type == :SV ? 0.5 : 1.0,
 
-            Cargs = Cargs_g,
-            Z     = Z,
+    # SV / SVDSP initialization
+    ϕ̄ = 0.5,
+    μ̄ = obs_var_type == :SV ? -15.0 : -15.0 + log(nPerGroup),
+    σ̄²ₙ = obs_var_type == :SV ? 0.25 : 1.0,
 
-            activeLags_ma=activeLags_ma,
-            activeLags_ar=activeLags_ar,
+    # Intercept and MA presample
+    intercept_dynamics = intercept_dynamics,
+    T_use = 2*p_max[2],
 
-            cache_ma = cache_ma,
-            cache_ar = cache_ar,
+    # Seasonal measurement volatility
+    seasonal_SV = seasonal_SV,
+    period_SV = period_SV,
+    K_SV = K_SV,
+    σ₀_SV_fourier = σ₀_SV_fourier
+)
 
-            ztrans=ztrans,
+algoSettings = (
+    # MCMC control
+    nBurn = nBurn, nIter = nIter + nBurn,
 
-            # --------------------------------------------------
-            # DSP / mixture settings
-            # --------------------------------------------------
-            updateσₙ = false,
-            nMixComp = 10,
+    # Model specification
+    INTERCEPT = INTERCEPT,
+    resid_label = iterated, method_label = Symbol(kf_method),
+    model_type = model_type, SAR_conditional = SAR_conditional,
+    obs_var_type = obs_var_type,       # :SV, :SVDSP, :StudentT, :static
+    state_var_type = state_var_type,   # :DSP, :static
 
-            α = 0.5,
-            β = 0.5,
+    # Regressors and stationarity
+    ma_regressor_type = :median_freeze,
+    clipped_partials = clipped_partials, p_threshold = p_threshold,
+    presample_AR = :posterior, presample_MA = :posterior,
 
-            # --------------------------------------------------
-            # Stochastic volatility (SV / DSP)
-            # --------------------------------------------------
-            ϕ̄₀ = 0.5,
-            κ̄₀ = 0.3,
+    # State innovation scaling
+    scaling = :none,                  # :full, :diagonal, :none
+    FisherInfo = nothing, normalization = false,
+    fixed_scaling = true, nCalibScale = nothing,
 
-            m̄₀ = -15,
-            σ̄₀ = 3,
-
-            ν̄₀ = 3,
-            ψ̄₀ = 1.0,
-
-            ϕ̄  = 0.5,
-            μ̄  = -15.0,
-            σ̄²ₙ = 1.0,
-
-            # --------------------------------------------------
-            # Indexing
-            # --------------------------------------------------
-            intercept_dynamics=intercept_dynamics,
-
-            # --------------------------------------------------
-            # MA presample window
-            # --------------------------------------------------
-            T_use = 2*p_max[2],
-            #T_use = p_max[2]+1,
-            #use_fourier = true
-        )
-
-
-        
-        algoSettings = (
-            # --------------------------------------------------
-            # MCMC control
-            # --------------------------------------------------
-            nBurn = nBurn,
-            nIter = nIter + nBurn,
-
-            # --------------------------------------------------
-            # Model switches
-            # --------------------------------------------------
-            INTERCEPT = INTERCEPT,
-
-            resid_label = iterated,
-            method_label = Symbol(kf_method),
-
-            model_type = model_type,
-            
-            SAR_conditional = SAR_conditional,
-
-            obs_var_type   = obs_var_type ,     # :SV, :SVDSP, :static
-            state_var_type = state_var_type ,    # :DSP, :static
-
-            ma_regressor_type = :median_freeze, #:current # :current
-            
-            clipped_partials = clipped_partials,
-            p_threshold      = p_threshold,
-
-            presample_AR = :recursive, # :posterior
-            presample_MA = :simple,    # :posterior
-            
-            scaling      =:none,            # Scaling of state innov, can be :full, :diagonal or :none
-            FisherInfo   = nothing,    # Scaling for the state
-            normalization = true,
-            fixed_scaling = true,
-            nCalibScale   = nothing,
-            freeze_iter   = 1000
-            )
+    # Adaptation and thinning
+    freeze_iter = 1000, thin_factor = 10
+)
         
 nCalibScale = 1000
 #scaling      = :none
@@ -564,7 +450,8 @@ algoSettings = (;algoSettings...,scaling = scaling,FisherInfo = FisherInfo,nCali
 t_st = time()
 Random.seed!(1)
 elapsed = @elapsed begin
-SAR_res = GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSettings)
+SAR_res = GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSettings; 
+                                  save_filtering = false, ν_student = df_student)
 #SAR44_res = GibbsSamplerTVSARMA_full_fourier(y_g, Y, priorSettings, modelSettings, algoSettings)
 #SAR44_res = GibbsSamplerTVSARMA_block(y_g, Y, priorSettings, modelSettings, algoSettings)
 end

@@ -40,6 +40,8 @@ T_group = size(SAR_res[1], 1)
 # Group size used in estimation
 nPerGroup_fit = modelSettings.nPerGroup   # = 720
 
+nPerGroup_plot = 1
+
 # Data actually entering the model
 timestamp_model = timestamp_train
 
@@ -67,7 +69,6 @@ xticks_custom = (Date.(tick_years, 1, 1),string.(tick_years))
 if INTERCEPT
 
     intercept_post = SAR_res[1][:, 1:1, :]
-
     T_intercept, _, nDraws = size(intercept_post)
 
     # Verify static intercept
@@ -78,9 +79,7 @@ if INTERCEPT
     end
 
     # Expand to original observation frequency
-    intercept_expanded = expand_grouped_states(
-        intercept_post, nPerGroup, T_intercept
-    )
+    intercept_expanded = expand_grouped_states(intercept_post, nPerGroup_plot, T_intercept)
 
     @assert size(intercept_expanded, 1) == length(time_ind)
 
@@ -116,7 +115,7 @@ if model_type == :SAR
         summarize_and_plot_t(
             expand_grouped_states(
                 trans_AR_reg[:, j:j, :],
-                nPerGroup,
+                nPerGroup_plot,
                 T
             );
             ylim = (-2, 2),
@@ -149,7 +148,7 @@ if model_type == :SAR
             summarize_and_plot_t(
                 expand_grouped_states(
                     trans_AR_seas[:, j:j, :],
-                    nPerGroup,
+                    nPerGroup_plot,
                     T
                 );
                 ylim = (-2, 2),
@@ -185,7 +184,7 @@ elseif model_type == :SMA
         summarize_and_plot_t(
             expand_grouped_states(
                 trans_MA_reg[:, j:j, :],
-                nPerGroup,
+                nPerGroup_plot,
                 T
             );
             ylim = (-2, 2),
@@ -215,7 +214,7 @@ elseif model_type == :SMA
             summarize_and_plot_t(
                 expand_grouped_states(
                     trans_MA_seas[:, j:j, :],
-                    nPerGroup,
+                    nPerGroup_plot,
                     T
                 );
                 ylim = (-2, 2),
@@ -258,7 +257,7 @@ elseif model_type == :SARMA
         summarize_and_plot_t(
             expand_grouped_states(
                 trans_AR_reg[:, j:j, :],
-                nPerGroup,
+                nPerGroup_plot,
                 T
             );
             ylim = (-2, 2),
@@ -291,7 +290,7 @@ elseif model_type == :SARMA
             summarize_and_plot_t(
                 expand_grouped_states(
                     trans_AR_seas[:, j:j, :],
-                    nPerGroup,
+                    nPerGroup_plot,
                     T
                 );
                 ylim = (-2, 2),
@@ -330,7 +329,7 @@ elseif model_type == :SARMA
         summarize_and_plot_t(
             expand_grouped_states(
                 trans_MA_reg[:, j:j, :],
-                nPerGroup,
+                nPerGroup_plot,
                 T
             );
             ylim = (-2, 2),
@@ -363,7 +362,7 @@ elseif model_type == :SARMA
             summarize_and_plot_t(
                 expand_grouped_states(
                     trans_MA_seas[:, j:j, :],
-                    nPerGroup,
+                    nPerGroup_plot,
                     T
                 );
                 ylim = (-2, 2),
@@ -391,7 +390,7 @@ if obs_var_type in (:SV, :SVDSP)
     )
 
     summarize_and_plot_t(
-        sd_meas .* sd ./ sqrt(nPerGroup);
+        sd_meas .* sd ./ sqrt(nPerGroup_plot);
         ylim = (0, 0.8),
         prefix = L"\sigma_{e,t}",
     )
@@ -402,20 +401,21 @@ elseif obs_var_type == :StudentT
     λ_student_post = SAR_res[9]
 
     # Reconstruct conditional measurement SD
-    sd_meas = reshape(σ_student_post, 1, :) ./
-              sqrt.(λ_student_post)
+    sd_meas = reshape(σ_student_post, 1, :) ./sqrt.(λ_student_post)
 
-    sd_meas = reshape(
-        sd_meas,
+    sd_meas = reshape(sd_meas,
         size(sd_meas, 1),
         1,
         size(sd_meas, 2)
     )
 
+
     summarize_and_plot_t(
         sd_meas .* sd;
         ylim = (0, 0.8),
-        prefix = L"\sigma_{e,t}")
+        prefix = L"\sigma_{e,t}",
+        xindex = 1:T_all)
+        #xticks = xticks_custom)
 
 elseif obs_var_type == :static
 
