@@ -7,7 +7,759 @@
 
 # Forecasting from posterior (MultiSAR with SV / SVDSP)
 @inline true_f(x) = exp(min(x, 700.0))
-function PredLocalMultiSAR_SV_gr(
+
+function PredLocalMultiSAR_SV_gr(nPredPerIter, yTest, zₜall_orig, pFit, season, statTrans, θₜpost, Hₜpost, ϕpost, σ²ₙpost, μpost, σₑₜpost, ϕ̃post, μ̃post, h̃post, σ̄²ₙpost, forecastHorizons; state_var_type::Symbol = :DSP, obs_var_type::Symbol = :SV, g_fc::Int = 1, INTERCEPT::Bool = true, H_freeze::Bool = false, STATE_fixed::Bool = false, SV_freeze::Bool = false, INTERCEPT_freeze::Bool = false, use_fourier::Bool = false, intercept_dynamics::Union{Symbol,Nothing}, startcol::Int, p_threshold::Float64 = 0.99, scaling::Bool = false, S_T = nothing, δ_state::Float64 = 0.0, δ_sv::Float64 = 0.0, ν_student::Float64 = 5.0, seasonal_sv_post = nothing, seasonal_mean_post = nothing)
+    @show H_freeze
+    @show STATE_fixed
+    @show SV_freeze
+    @show INTERCEPT_freeze
+    @show g_fc
+    # 1. Dimensions and validation
+    @assert g_fc >= 1
+    @assert nPredPerIter >= 1
+    @assert δ_state >= 0.0
+    @assert δ_sv >= 0.0
+    @assert state_var_type in (:DSP, :static)
+    @assert obs_var_type in (:SV, :SVDSP, :static, :StudentT)
+    @assert obs_var_type != :StudentT || (isfinite(ν_student) && ν_student > 0)
+    _, nIter = size(θₜpost)
+    nInnov = size(Hₜpost, 1)
+    @assert size(Hₜpost, 2) == nIter
+    @assert length(σₑₜpost) == nIter
+    @assert all(isfinite, σₑₜpost)
+    @assert all(>(0), σₑₜpost)
+    if state_var_type == :DSP
+        @assert size(ϕpost) == size(Hₜpost)
+        @assert size(μpost) == size(Hₜpost)
+        @assert all(isfinite, ϕpost)
+        @assert all(abs.(ϕpost) .< 1.0)
+    elseif state_var_type == :static
+        @assert all(isfinite, Hₜpost)
+        @assert all(Hₜpost .>= 0.0)
+    end
+    if obs_var_type == :SVDSP && !SV_freeze
+        @assert length(ϕ̃post) == nIter
+        @assert length(μ̃post) == nIter
+        @assert length(h̃post) == nIter
+        @assert all(isfinite, ϕ̃post)
+        @assert all(abs.(ϕ̃post) .< 1.0)
+    elseif obs_var_type == :SV && !SV_freeze
+        @assert length(ϕ̃post) == nIter
+        @assert length(μ̃post) == nIter
+        @assert length(σ̄²ₙpost) == nIter
+        @assert all(isfinite, σ̄²ₙpost)
+        @assert all(σ̄²ₙpost .>= 0.0)
+    end
+    # 2. Fisher scaling
+    if scaling && !STATE_fixed
+        S_T === nothing && error("scaling=true requires S_T.")
+        size(S_T) == (nInnov, nInnov) || error("S_T must have size ($nInnov, $nInnov).")
+    end
+    # 3. Forecast storage
+    activeLags = FindActiveLagsMultiSAR(pFit, season)
+    forecastHorizons = forecastHorizons[ (forecastHorizons .>= 1) .& (forecastHorizons .<= length(yTest)) ]
+    isempty(forecastHorizons) && error("No valid forecast horizons.")
+    @assert issorted(forecastHorizons)
+    @assert allunique(forecastHorizons)
+    nh = length(forecastHorizons)
+    maxHorizon = maximum(forecastHorizons)
+    # Optional deterministic measurement log-volatility seasonality.
+    seasonal_SV = !isnothing(seasonal_sv_post)
+    f_sv_future = nothing
+    if seasonal_SV
+        @assert obs_var_type in (:SV, :SVDSP)
+        @assert size(seasonal_sv_post.γ_post) == (2 * seasonal_sv_post.K, nIter)
+        @assert length(seasonal_sv_post.h_terminal_post) == nIter
+        @assert all(isfinite, seasonal_sv_post.γ_post)
+        @assert all(isfinite, seasonal_sv_post.h_terminal_post)
+        @assert all(isapprox.(σₑₜpost, exp.(seasonal_sv_post.h_terminal_post ./ 2)))
+        N_train = seasonal_sv_post.T_all
+        F_future = build_sv_fourier(maxHorizon,seasonal_sv_post.period,seasonal_sv_post.K;first_t = N_train + 1)
+        f_sv_future = F_future * seasonal_sv_post.γ_post
+        @show extrema(vec(median( exp.(f_sv_future ./ 2); dims=2 )))
+    end
+    # Deterministic mean: additive forcing or reference-level model.
+    seasonal_mean = !isnothing(seasonal_mean_post)
+    reference_mean = seasonal_mean && get(seasonal_mean_post, :mean_type, :additive) === :reference_mean
+    f_mean_future = nothing
+    m_history = nothing
+    if seasonal_mean
+        mp = seasonal_mean_post
+        @assert mp.T_all > 0 && mp.period > 0 && mp.K >= 0
+        @assert size(mp.α_post) == (2 * mp.K, nIter) && all(isfinite, mp.α_post)
+        if seasonal_SV
+            @assert mp.T_all == seasonal_sv_post.T_all
+        end
+        if reference_mean
+            @assert !INTERCEPT "Reference-mean forecasting requires INTERCEPT=false."
+            @assert size(mp.coef_post) == (1 + 2 * mp.K, nIter) && all(isfinite, mp.coef_post)
+            @assert size(θₜpost, 1) == nInnov == sum(pFit)
+            @assert get(mp, :basis, :sin_cos) === :sin_cos
+            L = length(zₜall_orig)
+            @assert L >= maximum(activeLags) && L <= mp.T_all "Supply actual observed lag history, newest first."
+            t_end = get(mp, :first_time, 1) + mp.T_all - 1
+            m_history = reference_mean_basis(t_end:-1:(t_end-L+1), mp.period, mp.K) * mp.coef_post
+            f_mean_future = reference_mean_basis((t_end+1):(t_end+maxHorizon), mp.period, mp.K) * mp.coef_post
+            @assert all(isfinite, m_history)
+        else
+            F_mean_future = build_sv_fourier(maxHorizon, mp.period, mp.K; first_t=mp.T_all+1)
+            f_mean_future = F_mean_future * mp.α_post
+        end
+        @assert all(isfinite, f_mean_future)
+        @show size(f_mean_future)
+        @show extrema(vec(median(f_mean_future; dims=2)))
+    end
+    @show seasonal_mean
+    LPS = zeros(nh)
+    MAE = fill(NaN, nh)
+    yPreds = fill( NaN, maxHorizon, nIter * nPredPerIter )
+    # 4. SAR cache and workspaces
+    cache = build_sarma_cache( pFit, season, activeLags; T = Float64 )
+    ϕ̃reg = zeros(Float64, length(activeLags))
+    ν_std = zeros(Float64, nInnov)
+    Δθ = zeros(Float64, nInnov)
+    # 5. Posterior predictive simulations
+    for i in 1:nIter, j in 1:nPredPerIter
+        # Initialize coefficient states and lag history
+        zₜall = copy(zₜall_orig)
+        if reference_mean
+            @views zₜall .-= m_history[:, i]
+        end
+        θ = copy(@view θₜpost[:, i])
+        # 6. Initialize state innovation variances
+        if state_var_type == :DSP
+            h = copy(@view Hₜpost[:, i])
+            μ = copy(@view μpost[:, i])
+            ϕ = copy(@view ϕpost[:, i])
+            σθ = similar(h)
+            # Effective grouped persistence
+            phi_eff_state = ϕ .^ g_fc
+            # Grouped DSP innovation scaling
+            cg_state = [ grouped_Z_scale(phi_k, g_fc) for phi_k in ϕ ]
+        elseif state_var_type == :static
+            Hvar = @view Hₜpost[:, i]
+            σθ = sqrt.(Hvar)
+        end
+        # 7. Initialize observational variance
+        σₑₜ = σₑₜpost[i]
+        # Standard stochastic volatility
+        if obs_var_type == :SV && !SV_freeze
+            h̃ = 2.0 * log(σₑₜpost[i])
+            μ̃ = μ̃post[i]
+            phi_sv = ϕ̃post[i]
+            ϕ̃ = phi_sv^g_fc
+            σ̄²ₙ = σ̄²ₙpost[i] *gaussian_sv_group_factor(phi_sv, g_fc)
+        # DSP stochastic volatility
+        elseif obs_var_type == :SVDSP && !SV_freeze
+            hstar = 2.0 * log(σₑₜpost[i])
+            h̃ = h̃post[i]
+            μ̃ = μ̃post[i]
+            ϕ̃ = ϕ̃post[i]
+            # Effective grouped persistence
+            phi_eff_sv = ϕ̃^g_fc
+            # Grouped DSP innovation scaling
+            cg_sv = grouped_Z_scale(ϕ̃, g_fc)
+        end
+        # Predictive trajectory index
+        count = 0
+        col = j + (i - 1) * nPredPerIter
+        # 8. Forecast horizon loop
+        for hor in 1:maxHorizon
+            new_group = (hor - 1) % g_fc == 0
+            # 9. Update coefficient states
+            if new_group
+                if state_var_type == :DSP && !STATE_fixed
+                    if !H_freeze
+                        @inbounds for k in eachindex(h)
+                            σₙk = 1.0
+                            ξ = rand( PolyaGammaPSWSampler( 1, 0.0 ) )
+                            η = ( cg_state[k] * σₙk / sqrt(ξ + δ_state) ) * randn()
+                            h[k] = μ[k] + phi_eff_state[k] * (h[k] - μ[k]) + η
+                        end
+                    end
+                    # State innovation standard deviations
+                    @inbounds for k in eachindex(h)
+                        σθ[k] = true_f(h[k] / 2)
+                    end
+                end
+                # Evolve coefficient states
+                if !STATE_fixed
+                    randn!(ν_std)
+                    @inbounds for k in eachindex(ν_std)
+                        ν_std[k] *= σθ[k]
+                    end
+                    if scaling
+                        mul!(Δθ, S_T, ν_std)
+                    else
+                        copyto!(Δθ, ν_std)
+                    end
+                    # Local linear trend intercept
+                    if INTERCEPT && intercept_dynamics === :ll
+                        if !INTERCEPT_freeze
+                            θ[1] += θ[2]
+                        end
+                        k_start = INTERCEPT_freeze ? 2 : 1
+                        @inbounds for k in k_start:length(Δθ)
+                            θ[k + 1] += Δθ[k]
+                        end
+                    # Random-walk coefficient states
+                    else
+                        k_start = INTERCEPT && INTERCEPT_freeze ? 2 : 1
+                        @inbounds for k in k_start:length(Δθ)
+                            θ[k] += Δθ[k]
+                        end
+                    end
+                end
+                # Transform latent states to stable SAR
+                θ_reg = INTERCEPT ? view(θ, startcol:length(θ)) : θ
+                MultiSARMAtoReg_cached!( ϕ̃reg, θ_reg, cache; threshold = p_threshold, ztrans = statTrans, negative_signs = true )
+            end
+            # 10. Observational volatility evolution
+            # Static or frozen measurement variance
+            if obs_var_type == :StudentT
+                λ = rand(Gamma(ν_student / 2, 2 / ν_student))
+                σₑₜ = σₑₜpost[i] / sqrt(λ)
+            elseif SV_freeze || obs_var_type == :static
+                σₑₜ = σₑₜpost[i]
+            # Update ONLY at forecasting group boundaries.
+            elseif new_group
+                # Standard stochastic volatility
+                if obs_var_type == :SV
+                    h̃ = μ̃ + ϕ̃ * (h̃ - μ̃) + sqrt(σ̄²ₙ) * randn()
+                    σₑₜ = true_f(h̃ / 2)
+                # DSP stochastic volatility
+                elseif obs_var_type == :SVDSP
+                    ξ_sv = rand( PolyaGammaPSWSampler( 1, 0.0 ) )
+                    η_sv = ( cg_sv / sqrt(ξ_sv + δ_sv) ) * randn()
+                    # Evolve grouped DSP log-innovation
+                    h̃ = μ̃ + phi_eff_sv * (h̃ - μ̃) + η_sv
+                    # Evolve log observational variance
+                    hstar += true_f(h̃ / 2) * randn()
+                    # Individual measurement SD
+                    σₑₜ = true_f(hstar / 2)
+                end
+            end
+            # 11. Conditional predictive mean
+            pred_mean = 0.0
+            @inbounds @simd for k in eachindex(activeLags)
+                pred_mean += zₜall[activeLags[k]] * ϕ̃reg[k]
+            end
+            if INTERCEPT
+                pred_mean += θ[1]
+            end
+            # Add future mean to the conditional prediction (raw transformed scale).
+            if seasonal_mean
+                pred_mean += f_mean_future[hor, i]
+            end
+            # 12. Predictive simulation
+            σ_pred = seasonal_SV ? σₑₜ * exp(f_sv_future[hor, i] / 2) : σₑₜ
+            predDist = Normal(pred_mean, σ_pred)
+            yPred = rand(predDist)
+            yPreds[hor, col] = yPred
+            # 13. Predictive density contribution
+            if hor ∈ forecastHorizons
+                count += 1
+                LPS[count] += pdf( predDist, yTest[hor] )
+            end
+            # 14. Update lag history
+            @inbounds begin
+                for k in length(zₜall):-1:2
+                    zₜall[k] = zₜall[k - 1]
+                end
+                zₜall[1] = reference_mean ? yPred - f_mean_future[hor, i] : yPred
+            end
+        end
+    end
+    # 15. Forecast evaluation
+    LPS .= log.( LPS ./ (nIter * nPredPerIter) )
+    medianPred = vec( median(yPreds; dims = 2) )
+    MAE .= abs.( medianPred[forecastHorizons] .- yTest[forecastHorizons] )
+    return yPreds, LPS, MAE
+end
+
+
+function PredLocalMultiSAR_SV_gr_with_fourier_as_an_intercept(
+    nPredPerIter,
+    yTest,
+    zₜall_orig,
+    pFit,
+    season,
+    statTrans,
+    θₜpost,
+    Hₜpost,
+    ϕpost,
+    σ²ₙpost,
+    μpost,
+    σₑₜpost,
+    ϕ̃post,
+    μ̃post,
+    h̃post,
+    σ̄²ₙpost,
+    forecastHorizons;
+    state_var_type::Symbol = :DSP,
+    obs_var_type::Symbol = :SV,
+    g_fc::Int = 1,
+    INTERCEPT::Bool = true,
+    H_freeze::Bool = false,
+    STATE_fixed::Bool = false,
+    SV_freeze::Bool = false,
+    INTERCEPT_freeze::Bool = false,
+    use_fourier::Bool = false,
+    intercept_dynamics::Union{Symbol,Nothing},
+    startcol::Int,
+    p_threshold::Float64 = 0.99,
+    scaling::Bool = false,
+    S_T = nothing,
+    δ_state::Float64 = 0.0,
+    δ_sv::Float64 = 0.0,
+    ν_student::Float64 = 5.0,
+    seasonal_sv_post = nothing,
+    seasonal_mean_post = nothing
+)
+
+    @show H_freeze
+    @show STATE_fixed
+    @show SV_freeze
+    @show INTERCEPT_freeze
+    @show g_fc
+
+    ########################################################
+    # 1. Dimensions and validation
+    ########################################################
+    @assert g_fc >= 1
+    @assert nPredPerIter >= 1
+    @assert δ_state >= 0.0
+    @assert δ_sv >= 0.0
+    @assert state_var_type in (:DSP, :static)
+    @assert obs_var_type in (:SV, :SVDSP, :static, :StudentT)
+    @assert obs_var_type != :StudentT || (isfinite(ν_student) && ν_student > 0)
+    _, nIter = size(θₜpost)
+    nInnov = size(Hₜpost, 1)
+    @assert size(Hₜpost, 2) == nIter
+    @assert length(σₑₜpost) == nIter
+    @assert all(isfinite, σₑₜpost)
+    @assert all(>(0), σₑₜpost)
+    if state_var_type == :DSP
+        @assert size(ϕpost) == size(Hₜpost)
+        @assert size(μpost) == size(Hₜpost)
+        @assert all(isfinite, ϕpost)
+        @assert all(abs.(ϕpost) .< 1.0)
+    elseif state_var_type == :static
+        @assert all(isfinite, Hₜpost)
+        @assert all(Hₜpost .>= 0.0)
+    end
+    if obs_var_type == :SVDSP && !SV_freeze
+        @assert length(ϕ̃post) == nIter
+        @assert length(μ̃post) == nIter
+        @assert length(h̃post) == nIter
+        @assert all(isfinite, ϕ̃post)
+        @assert all(abs.(ϕ̃post) .< 1.0)
+    elseif obs_var_type == :SV && !SV_freeze
+        @assert length(ϕ̃post) == nIter
+        @assert length(μ̃post) == nIter
+        @assert length(σ̄²ₙpost) == nIter
+        @assert all(isfinite, σ̄²ₙpost)
+        @assert all(σ̄²ₙpost .>= 0.0)
+    end
+    ########################################################
+    # 2. Fisher scaling
+    ########################################################
+    if scaling && !STATE_fixed
+        S_T === nothing &&
+            error("scaling=true requires S_T.")
+        size(S_T) == (nInnov, nInnov) ||
+            error("S_T must have size ($nInnov, $nInnov).")
+    end
+    ########################################################
+    # 3. Forecast storage
+    ########################################################
+    activeLags = FindActiveLagsMultiSAR(pFit, season)
+    forecastHorizons = forecastHorizons[
+        (forecastHorizons .>= 1) .&
+        (forecastHorizons .<= length(yTest))
+    ]
+    isempty(forecastHorizons) &&
+        error("No valid forecast horizons.")
+    @assert issorted(forecastHorizons)
+    @assert allunique(forecastHorizons)
+    nh = length(forecastHorizons)
+    maxHorizon = maximum(forecastHorizons)
+
+    # Optional deterministic measurement log-volatility seasonality.
+    seasonal_SV = !isnothing(seasonal_sv_post)
+    f_sv_future = nothing
+    if seasonal_SV
+        @assert obs_var_type in (:SV, :SVDSP)
+        @assert size(seasonal_sv_post.γ_post) == (2 * seasonal_sv_post.K, nIter)
+        @assert length(seasonal_sv_post.h_terminal_post) == nIter
+        @assert all(isfinite, seasonal_sv_post.γ_post)
+        @assert all(isfinite, seasonal_sv_post.h_terminal_post)
+        @assert all(isapprox.(σₑₜpost, exp.(seasonal_sv_post.h_terminal_post ./ 2)))
+        N_train = seasonal_sv_post.T_all
+        F_future = build_sv_fourier(maxHorizon,seasonal_sv_post.period,seasonal_sv_post.K;first_t = N_train + 1)
+        f_sv_future = F_future * seasonal_sv_post.γ_post
+
+        @show extrema(vec(median(
+            exp.(f_sv_future ./ 2); dims=2
+        )))
+    end
+    # Optional deterministic mean seasonality on the original time grid.
+    seasonal_mean = !isnothing(seasonal_mean_post)
+    f_mean_future = nothing
+    if seasonal_mean
+        mp = seasonal_mean_post
+        @assert mp.T_all > 0
+        @assert mp.period > 0
+        @assert mp.K >= 0
+        @assert size(mp.α_post) == (2 * mp.K, nIter)
+        @assert all(isfinite, mp.α_post)
+        if seasonal_SV
+            @assert mp.T_all == seasonal_sv_post.T_all
+        end
+        F_mean_future = build_sv_fourier(
+            maxHorizon, mp.period, mp.K; first_t = mp.T_all + 1
+        )
+        f_mean_future = F_mean_future * mp.α_post
+        @assert all(isfinite, f_mean_future)
+        @show size(f_mean_future)
+        @show extrema(vec(median(f_mean_future; dims=2)))
+    end
+    @show seasonal_mean
+    LPS = zeros(nh)
+    MAE = fill(NaN, nh)
+    yPreds = fill(
+        NaN,
+        maxHorizon,
+        nIter * nPredPerIter
+    )
+    ########################################################
+    # 4. SAR cache and workspaces
+    ########################################################
+    cache = build_sarma_cache(
+        pFit,
+        season,
+        activeLags;
+        T = Float64
+    )
+    ϕ̃reg = zeros(Float64, length(activeLags))
+    ν_std = zeros(Float64, nInnov)
+    Δθ = zeros(Float64, nInnov)
+    ########################################################
+    # 5. Posterior predictive simulations
+    ########################################################
+    for i in 1:nIter, j in 1:nPredPerIter
+        ####################################################
+        # Initialize coefficient states and lag history
+        ####################################################
+        zₜall = copy(zₜall_orig)
+        θ = copy(@view θₜpost[:, i])
+        ####################################################
+        # 6. Initialize state innovation variances
+        #
+        # Hₜpost and μpost are already converted to the
+        # FORECASTING grouped scale.
+        #
+        # ϕpost remains on the ORIGINAL time scale.
+        ####################################################
+        if state_var_type == :DSP
+            h = copy(@view Hₜpost[:, i])
+            μ = copy(@view μpost[:, i])
+            ϕ = copy(@view ϕpost[:, i])
+            σθ = similar(h)
+            # Effective grouped persistence
+            phi_eff_state = ϕ .^ g_fc
+            # Grouped DSP innovation scaling
+            cg_state = [
+                grouped_Z_scale(phi_k, g_fc)
+                for phi_k in ϕ
+            ]
+        elseif state_var_type == :static
+            # Hₜpost already contains the static state
+            # innovation variance on forecasting scale.
+            Hvar = @view Hₜpost[:, i]
+            σθ = sqrt.(Hvar)
+        end
+        ####################################################
+        # 7. Initialize observational variance
+        #
+        # σₑₜpost is always the individual-observation SD.
+        # It must NOT be multiplied by sqrt(g_fc).
+        ####################################################
+        σₑₜ = σₑₜpost[i]
+        # Standard stochastic volatility
+        
+        if obs_var_type == :SV && !SV_freeze
+            h̃ = 2.0 * log(σₑₜpost[i])
+            μ̃ = μ̃post[i]
+            # Original-frequency persistence
+            phi_sv = ϕ̃post[i]
+            # Effective forecasting persistence
+            ϕ̃ = phi_sv^g_fc
+            # Effective forecasting innovation variance
+            σ̄²ₙ = σ̄²ₙpost[i] *gaussian_sv_group_factor(phi_sv, g_fc)
+
+        # DSP stochastic volatility
+        elseif obs_var_type == :SVDSP && !SV_freeze
+            # Log measurement variance
+            hstar = 2.0 * log(σₑₜpost[i])
+            # DSP log-innovation variance:
+            # FORECASTING grouped scale
+            h̃ = h̃post[i]
+            # DSP long-run mean:
+            # FORECASTING grouped scale
+            μ̃ = μ̃post[i]
+            # DSP persistence:
+            # ORIGINAL time scale
+            ϕ̃ = ϕ̃post[i]
+            # Effective grouped persistence
+            phi_eff_sv = ϕ̃^g_fc
+            # Grouped DSP innovation scaling
+            cg_sv = grouped_Z_scale(ϕ̃, g_fc)
+        end
+        ####################################################
+        # Predictive trajectory index
+        ####################################################
+        count = 0
+        col = j + (i - 1) * nPredPerIter
+        ####################################################
+        # 8. Forecast horizon loop
+        ####################################################
+        for hor in 1:maxHorizon
+            ################################################
+            # Identify forecasting group boundary
+            #
+            # g_fc = 1:
+            #   update at every observation
+            #
+            # g_fc = 5:
+            #   update at 1, 6, 11, 16, ...
+            #
+            # g_fc = 10:
+            #   update at 1, 11, 21, ...
+            ################################################
+            new_group = (hor - 1) % g_fc == 0
+            ################################################
+            # 9. Update coefficient states
+            ################################################
+            if new_group
+                ############################################
+                # DSP state innovation variances
+                ############################################
+                if state_var_type == :DSP && !STATE_fixed
+                    if !H_freeze
+                        @inbounds for k in eachindex(h)
+                            # Fixed original-scale DSP
+                            # innovation scale
+                            σₙk = 1.0
+                            ξ = rand(
+                                PolyaGammaPSWSampler(
+                                    1,
+                                    0.0
+                                )
+                            )
+                            η = (
+                                cg_state[k] *
+                                σₙk /
+                                sqrt(ξ + δ_state)
+                            ) * randn()
+                            h[k] = μ[k] +
+                                   phi_eff_state[k] *
+                                   (h[k] - μ[k]) +
+                                   η
+                        end
+                    end
+                    ########################################
+                    # State innovation standard deviations
+                    ########################################
+                    @inbounds for k in eachindex(h)
+                        σθ[k] = true_f(h[k] / 2)
+                    end
+                end
+                ############################################
+                # Evolve coefficient states
+                ############################################
+                if !STATE_fixed
+                    randn!(ν_std)
+                    @inbounds for k in eachindex(ν_std)
+                        ν_std[k] *= σθ[k]
+                    end
+                    ########################################
+                    # Optional Fisher scaling
+                    ########################################
+                    if scaling
+                        mul!(Δθ, S_T, ν_std)
+                    else
+                        copyto!(Δθ, ν_std)
+                    end
+                    ########################################
+                    # Local linear trend intercept
+                    ########################################
+                    if INTERCEPT &&
+                       intercept_dynamics === :ll
+                        if !INTERCEPT_freeze
+                            θ[1] += θ[2]
+                        end
+                        k_start = INTERCEPT_freeze ? 2 : 1
+                        @inbounds for k in k_start:length(Δθ)
+                            θ[k + 1] += Δθ[k]
+                        end
+                    ########################################
+                    # Random-walk coefficient states
+                    ########################################
+                    else
+                        k_start =
+                            INTERCEPT && INTERCEPT_freeze ?
+                            2 : 1
+                        @inbounds for k in k_start:length(Δθ)
+                            θ[k] += Δθ[k]
+                        end
+                    end
+                end
+                ############################################
+                # Transform latent states to stable SAR
+                # coefficients
+                ############################################
+                θ_reg = INTERCEPT ?
+                    view(θ, startcol:length(θ)) : θ
+                MultiSARMAtoReg_cached!(
+                    ϕ̃reg,
+                    θ_reg,
+                    cache;
+                    threshold = p_threshold,
+                    ztrans = statTrans,
+                    negative_signs = true
+                )
+            end
+            ################################################
+            # 10. Observational volatility evolution
+            ################################################
+            # Static or frozen measurement variance
+            #
+            # No group-size adjustment.
+         if obs_var_type == :StudentT
+            λ = rand(Gamma(ν_student / 2, 2 / ν_student))
+            σₑₜ = σₑₜpost[i] / sqrt(λ)
+            elseif SV_freeze || obs_var_type == :static
+                σₑₜ = σₑₜpost[i]
+            # Time-varying observational volatility
+            #
+            # Update ONLY at forecasting group boundaries.
+            elseif new_group
+                ############################################
+                # Standard stochastic volatility
+                ############################################
+                if obs_var_type == :SV
+                    # ϕ̃ and σ̄²ₙ must already be on the
+                    # forecasting transition scale.
+                    h̃ = μ̃ +
+                         ϕ̃ * (h̃ - μ̃) +
+                         sqrt(σ̄²ₙ) * randn()
+                    σₑₜ = true_f(h̃ / 2)
+                ############################################
+                # DSP stochastic volatility
+                ############################################
+                elseif obs_var_type == :SVDSP
+                    ξ_sv = rand(
+                        PolyaGammaPSWSampler(
+                            1,
+                            0.0
+                        )
+                    )
+                    η_sv = (
+                        cg_sv /
+                        sqrt(ξ_sv + δ_sv)
+                    ) * randn()
+                    ########################################
+                    # Evolve grouped DSP log-innovation
+                    # variance
+                    ########################################
+                    h̃ = μ̃ +
+                         phi_eff_sv * (h̃ - μ̃) +
+                         η_sv
+                    ########################################
+                    # Evolve log observational variance
+                    ########################################
+                    hstar += true_f(h̃ / 2) * randn()
+                    ########################################
+                    # Individual measurement SD
+                    ########################################
+                    σₑₜ = true_f(hstar / 2)
+                end
+            end
+            # Between forecasting group boundaries:
+            #
+            # θ, ϕ̃reg and σₑₜ remain unchanged.
+            ################################################
+            # 11. Conditional predictive mean
+            #
+            # Evaluated at EVERY individual forecast horizon.
+            ################################################
+            pred_mean = 0.0
+            @inbounds @simd for k in eachindex(activeLags)
+                pred_mean +=
+                    zₜall[activeLags[k]] * ϕ̃reg[k]
+            end
+            if INTERCEPT
+                pred_mean += θ[1]
+            end
+            # Add the static Fourier mean at every individual horizon.
+            if seasonal_mean
+                pred_mean += f_mean_future[hor, i]
+            end
+            ################################################
+            # 12. Predictive simulation
+            #
+            # Generate individual observations, NOT grouped
+            # observations.
+            ################################################
+            # Keep σₑₜ stochastic; apply seasonality only to the
+            # observation SD, at every horizon (also when SV is frozen).
+            σ_pred = seasonal_SV ?
+                σₑₜ * exp(f_sv_future[hor, i] / 2) : σₑₜ
+            predDist = Normal(pred_mean, σ_pred)
+            yPred = rand(predDist)
+            yPreds[hor, col] = yPred
+            ################################################
+            # 13. Predictive density contribution
+            ################################################
+            if hor ∈ forecastHorizons
+                count += 1
+                LPS[count] += pdf(
+                    predDist,
+                    yTest[hor]
+                )
+            end
+            ################################################
+            # 14. Update lag history
+            #
+            # At EVERY individual forecast horizon.
+            ################################################
+            @inbounds begin
+                for k in length(zₜall):-1:2
+                    zₜall[k] = zₜall[k - 1]
+                end
+                zₜall[1] = yPred
+            end
+        end
+    end
+    ########################################################
+    # 15. Forecast evaluation
+    ########################################################
+    LPS .= log.(
+        LPS ./ (nIter * nPredPerIter)
+    )
+    medianPred = vec(
+        median(yPreds; dims = 2)
+    )
+    MAE .= abs.(
+        medianPred[forecastHorizons] .-
+        yTest[forecastHorizons]
+    )
+    return yPreds, LPS, MAE
+end
+
+
+function PredLocalMultiSAR_SV_gr_orig(
     nPredPerIter,
     yTest,
     zₜall_orig,
@@ -437,616 +1189,6 @@ function PredLocalMultiSAR_SV_gr(
 end
 
 
-
-
-function PredLocalMultiSAR_SV_gr_without_t(
-    nPredPerIter,
-    yTest,
-    zₜall_orig,
-    pFit,
-    season,
-    statTrans,
-    θₜpost,
-    Hₜpost,
-    ϕpost,
-    σ²ₙpost,
-    μpost,
-    σₑₜpost,
-    ϕ̃post,
-    μ̃post,
-    h̃post,
-    σ̄²ₙpost,
-    forecastHorizons;
-
-    state_var_type::Symbol = :DSP,
-    obs_var_type::Symbol = :SV,
-
-    g_fc::Int = 1,
-
-    INTERCEPT::Bool = true,
-    H_freeze::Bool = false,
-    STATE_fixed::Bool = false,
-    SV_freeze::Bool = false,
-    INTERCEPT_freeze::Bool = false,
-
-    use_fourier::Bool = false,
-    intercept_dynamics::Union{Symbol,Nothing},
-    startcol::Int,
-
-    p_threshold::Float64 = 0.99,
-
-    scaling::Bool = false,
-    S_T = nothing,
-
-    δ_state::Float64 = 0.0,
-    δ_sv::Float64 = 0.0
-)
-
-    ########################################################
-    # 1. Dimensions and validation
-    ########################################################
-
-    @assert g_fc >= 1
-    @assert nPredPerIter >= 1
-
-    @assert δ_state >= 0.0
-    @assert δ_sv >= 0.0
-
-    @assert state_var_type in (:DSP, :static)
-    @assert obs_var_type in (:SV, :SVDSP, :static)
-
-    _, nIter = size(θₜpost)
-
-    nInnov = size(Hₜpost, 1)
-
-    @assert size(Hₜpost, 2) == nIter
-    @assert length(σₑₜpost) == nIter
-    @assert all(isfinite, σₑₜpost)
-    @assert all(>(0), σₑₜpost)
-
-    if state_var_type == :DSP
-
-        @assert size(ϕpost) == size(Hₜpost)
-        @assert size(μpost) == size(Hₜpost)
-
-        @assert all(isfinite, ϕpost)
-        @assert all(abs.(ϕpost) .< 1.0)
-
-    elseif state_var_type == :static
-
-        @assert all(isfinite, Hₜpost)
-        @assert all(Hₜpost .>= 0.0)
-
-    end
-
-    if obs_var_type == :SVDSP && !SV_freeze
-
-        @assert length(ϕ̃post) == nIter
-        @assert length(μ̃post) == nIter
-        @assert length(h̃post) == nIter
-
-        @assert all(isfinite, ϕ̃post)
-        @assert all(abs.(ϕ̃post) .< 1.0)
-
-    elseif obs_var_type == :SV && !SV_freeze
-
-        @assert length(ϕ̃post) == nIter
-        @assert length(μ̃post) == nIter
-        @assert length(σ̄²ₙpost) == nIter
-
-        @assert all(isfinite, σ̄²ₙpost)
-        @assert all(σ̄²ₙpost .>= 0.0)
-
-    end
-
-    ########################################################
-    # 2. Fisher scaling
-    ########################################################
-
-    if scaling && !STATE_fixed
-
-        S_T === nothing &&
-            error("scaling=true requires S_T.")
-
-        size(S_T) == (nInnov, nInnov) ||
-            error("S_T must have size ($nInnov, $nInnov).")
-
-    end
-
-    ########################################################
-    # 3. Forecast storage
-    ########################################################
-
-    activeLags = FindActiveLagsMultiSAR(pFit, season)
-
-    forecastHorizons = forecastHorizons[
-        (forecastHorizons .>= 1) .&
-        (forecastHorizons .<= length(yTest))
-    ]
-
-    isempty(forecastHorizons) &&
-        error("No valid forecast horizons.")
-
-    @assert issorted(forecastHorizons)
-    @assert allunique(forecastHorizons)
-
-    nh = length(forecastHorizons)
-
-    maxHorizon = maximum(forecastHorizons)
-
-    LPS = zeros(nh)
-
-    MAE = fill(NaN, nh)
-
-    yPreds = fill(
-        NaN,
-        maxHorizon,
-        nIter * nPredPerIter
-    )
-
-    ########################################################
-    # 4. SAR cache and workspaces
-    ########################################################
-
-    cache = build_sarma_cache(
-        pFit,
-        season,
-        activeLags;
-        T = Float64
-    )
-
-    ϕ̃reg = zeros(Float64, length(activeLags))
-
-    ν_std = zeros(Float64, nInnov)
-
-    Δθ = zeros(Float64, nInnov)
-
-    ########################################################
-    # 5. Posterior predictive simulations
-    ########################################################
-
-    for i in 1:nIter, j in 1:nPredPerIter
-
-        ####################################################
-        # Initialize coefficient states and lag history
-        ####################################################
-
-        zₜall = copy(zₜall_orig)
-
-        θ = copy(@view θₜpost[:, i])
-
-        ####################################################
-        # 6. Initialize state innovation variances
-        #
-        # Hₜpost and μpost are already converted to the
-        # FORECASTING grouped scale.
-        #
-        # ϕpost remains on the ORIGINAL time scale.
-        ####################################################
-
-        if state_var_type == :DSP
-
-            h = copy(@view Hₜpost[:, i])
-
-            μ = copy(@view μpost[:, i])
-
-            ϕ = copy(@view ϕpost[:, i])
-
-            σθ = similar(h)
-
-            # Effective grouped persistence
-            phi_eff_state = ϕ .^ g_fc
-
-            # Grouped DSP innovation scaling
-            cg_state = [
-                grouped_Z_scale(phi_k, g_fc)
-                for phi_k in ϕ
-            ]
-
-        elseif state_var_type == :static
-
-            # Hₜpost already contains the static state
-            # innovation variance on forecasting scale.
-
-            Hvar = @view Hₜpost[:, i]
-
-            σθ = sqrt.(Hvar)
-
-        end
-
-        ####################################################
-        # 7. Initialize observational variance
-        #
-        # σₑₜpost is always the individual-observation SD.
-        # It must NOT be multiplied by sqrt(g_fc).
-        ####################################################
-
-        σₑₜ = σₑₜpost[i]
-
-        # --------------------------------------------------
-        # Standard stochastic volatility
-        # --------------------------------------------------
-
-        if obs_var_type == :SV && !SV_freeze
-
-            h̃ = 2.0 * log(σₑₜpost[i])
-
-            μ̃ = μ̃post[i]
-
-            # Already converted to forecasting scale
-            ϕ̃ = ϕ̃post[i]
-
-            # Already converted to forecasting scale
-            σ̄²ₙ = σ̄²ₙpost[i]
-
-        # --------------------------------------------------
-        # DSP stochastic volatility
-        # --------------------------------------------------
-
-        elseif obs_var_type == :SVDSP && !SV_freeze
-
-            # Log measurement variance
-            hstar = 2.0 * log(σₑₜpost[i])
-
-            # DSP log-innovation variance:
-            # FORECASTING grouped scale
-            h̃ = h̃post[i]
-
-            # DSP long-run mean:
-            # FORECASTING grouped scale
-            μ̃ = μ̃post[i]
-
-            # DSP persistence:
-            # ORIGINAL time scale
-            ϕ̃ = ϕ̃post[i]
-
-            # Effective grouped persistence
-            phi_eff_sv = ϕ̃^g_fc
-
-            # Grouped DSP innovation scaling
-            cg_sv = grouped_Z_scale(ϕ̃, g_fc)
-
-        end
-
-        ####################################################
-        # Predictive trajectory index
-        ####################################################
-
-        count = 0
-
-        col = j + (i - 1) * nPredPerIter
-
-        ####################################################
-        # 8. Forecast horizon loop
-        ####################################################
-
-        for hor in 1:maxHorizon
-
-            ################################################
-            # Identify forecasting group boundary
-            #
-            # g_fc = 1:
-            #   update at every observation
-            #
-            # g_fc = 5:
-            #   update at 1, 6, 11, 16, ...
-            #
-            # g_fc = 10:
-            #   update at 1, 11, 21, ...
-            ################################################
-
-            new_group = (hor - 1) % g_fc == 0
-
-            ################################################
-            # 9. Update coefficient states
-            ################################################
-
-            if new_group
-
-                ############################################
-                # DSP state innovation variances
-                ############################################
-
-                if state_var_type == :DSP && !STATE_fixed
-
-                    if !H_freeze
-
-                        @inbounds for k in eachindex(h)
-
-                            # Fixed original-scale DSP
-                            # innovation scale
-                            σₙk = 1.0
-
-                            ξ = rand(
-                                PolyaGammaPSWSampler(
-                                    1,
-                                    0.0
-                                )
-                            )
-
-                            η = (
-                                cg_state[k] *
-                                σₙk /
-                                sqrt(ξ + δ_state)
-                            ) * randn()
-
-                            h[k] = μ[k] +
-                                   phi_eff_state[k] *
-                                   (h[k] - μ[k]) +
-                                   η
-
-                        end
-
-                    end
-
-                    ########################################
-                    # State innovation standard deviations
-                    ########################################
-
-                    @inbounds for k in eachindex(h)
-
-                        σθ[k] = true_f(h[k] / 2)
-
-                    end
-
-                end
-
-                ############################################
-                # Evolve coefficient states
-                ############################################
-
-                if !STATE_fixed
-
-                    randn!(ν_std)
-
-                    @inbounds for k in eachindex(ν_std)
-
-                        ν_std[k] *= σθ[k]
-
-                    end
-
-                    ########################################
-                    # Optional Fisher scaling
-                    ########################################
-
-                    if scaling
-
-                        mul!(Δθ, S_T, ν_std)
-
-                    else
-
-                        copyto!(Δθ, ν_std)
-
-                    end
-
-                    ########################################
-                    # Local linear trend intercept
-                    ########################################
-
-                    if INTERCEPT &&
-                       intercept_dynamics === :ll
-
-                        if !INTERCEPT_freeze
-
-                            θ[1] += θ[2]
-
-                        end
-
-                        k_start = INTERCEPT_freeze ? 2 : 1
-
-                        @inbounds for k in k_start:length(Δθ)
-
-                            θ[k + 1] += Δθ[k]
-
-                        end
-
-                    ########################################
-                    # Random-walk coefficient states
-                    ########################################
-
-                    else
-
-                        k_start =
-                            INTERCEPT && INTERCEPT_freeze ?
-                            2 : 1
-
-                        @inbounds for k in k_start:length(Δθ)
-
-                            θ[k] += Δθ[k]
-
-                        end
-
-                    end
-
-                end
-
-                ############################################
-                # Transform latent states to stable SAR
-                # coefficients
-                ############################################
-
-                θ_reg = INTERCEPT ?
-                    view(θ, startcol:length(θ)) : θ
-
-                MultiSARMAtoReg_cached!(
-                    ϕ̃reg,
-                    θ_reg,
-                    cache;
-                    threshold = p_threshold,
-                    ztrans = statTrans,
-                    negative_signs = true
-                )
-
-            end
-
-            ################################################
-            # 10. Observational volatility evolution
-            ################################################
-
-            # ------------------------------------------------
-            # Static or frozen measurement variance
-            #
-            # No group-size adjustment.
-            # ------------------------------------------------
-
-            if SV_freeze || obs_var_type == :static
-
-                σₑₜ = σₑₜpost[i]
-
-            # ------------------------------------------------
-            # Time-varying observational volatility
-            #
-            # Update ONLY at forecasting group boundaries.
-            # ------------------------------------------------
-
-            elseif new_group
-
-                ############################################
-                # Standard stochastic volatility
-                ############################################
-
-                if obs_var_type == :SV
-                    h̃ = μ̃ +ϕ̃ * (h̃ - μ̃) +sqrt(σ̄²ₙ) * randn()
-                    σₑₜ = true_f(h̃ / 2)
-
-                ############################################
-                # DSP stochastic volatility
-                ############################################
-
-                elseif obs_var_type == :SVDSP
-
-                    ξ_sv = rand(
-                        PolyaGammaPSWSampler(
-                            1,
-                            0.0
-                        )
-                    )
-
-                    η_sv = (
-                        cg_sv /
-                        sqrt(ξ_sv + δ_sv)
-                    ) * randn()
-
-                    ########################################
-                    # Evolve grouped DSP log-innovation
-                    # variance
-                    ########################################
-
-                    h̃ = μ̃ +
-                         phi_eff_sv * (h̃ - μ̃) +
-                         η_sv
-
-                    ########################################
-                    # Evolve log observational variance
-                    ########################################
-
-                    hstar += true_f(h̃ / 2) * randn()
-
-                    ########################################
-                    # Individual measurement SD
-                    ########################################
-
-                    σₑₜ = true_f(hstar / 2)
-
-                end
-
-            end
-
-            # Between forecasting group boundaries:
-            #
-            # θ, ϕ̃reg and σₑₜ remain unchanged.
-
-            ################################################
-            # 11. Conditional predictive mean
-            #
-            # Evaluated at EVERY individual forecast horizon.
-            ################################################
-
-            pred_mean = 0.0
-
-            @inbounds @simd for k in eachindex(activeLags)
-
-                pred_mean +=
-                    zₜall[activeLags[k]] * ϕ̃reg[k]
-
-            end
-
-            if INTERCEPT
-
-                pred_mean += θ[1]
-
-            end
-
-            ################################################
-            # 12. Predictive simulation
-            #
-            # Generate individual observations, NOT grouped
-            # observations.
-            ################################################
-
-            predDist = Normal(pred_mean, σₑₜ)
-
-            yPred = rand(predDist)
-
-            yPreds[hor, col] = yPred
-
-            ################################################
-            # 13. Predictive density contribution
-            ################################################
-
-            if hor ∈ forecastHorizons
-
-                count += 1
-
-                LPS[count] += pdf(
-                    predDist,
-                    yTest[hor]
-                )
-
-            end
-
-            ################################################
-            # 14. Update lag history
-            #
-            # At EVERY individual forecast horizon.
-            ################################################
-
-            @inbounds begin
-
-                for k in length(zₜall):-1:2
-
-                    zₜall[k] = zₜall[k - 1]
-
-                end
-
-                zₜall[1] = yPred
-
-            end
-
-        end
-
-    end
-
-    ########################################################
-    # 15. Forecast evaluation
-    ########################################################
-
-    LPS .= log.(
-        LPS ./ (nIter * nPredPerIter)
-    )
-
-    medianPred = vec(
-        median(yPreds; dims = 2)
-    )
-
-    MAE .= abs.(
-        medianPred[forecastHorizons] .-
-        yTest[forecastHorizons]
-    )
-
-    return yPreds, LPS, MAE
-
-end
 
 
 function PredLocalMultiSAR_SV_gr_cluster(

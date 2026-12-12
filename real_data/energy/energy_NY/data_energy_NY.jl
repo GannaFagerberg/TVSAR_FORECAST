@@ -37,10 +37,9 @@ df.energy = Float64.(df.energy)
 # ============================================================
 # 2. Training and test periods
 # ============================================================
-
-train_end  = Date(2022, 1, 1)
-test_start = Date(2022, 1, 2)
-test_end   = Date(2022, 1, 20)
+train_end  = Date(2020, 3, 1)
+test_start = Date(2020, 3, 2)
+test_end   = Date(2020, 4, 1)
 
 df_train = df[df.DATE .<= train_end, :]
 df_test = df[(df.DATE .>= test_start) .&(df.DATE .<= test_end),: ]

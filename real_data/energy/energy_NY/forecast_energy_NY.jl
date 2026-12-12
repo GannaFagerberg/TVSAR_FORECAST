@@ -10,7 +10,7 @@ intercept_dynamics = modelSettings.intercept_dynamics
 H_freeze_fc         = false
 STATE_fixed_fc      = false
 SV_freeze_fc        = false
-INTERCEPT_freeze_fc = INTERCEPT && intercept_dynamics === :static
+INTERCEPT_freeze_fc = false
 
 ν_student = df_student  # Must match Gibbs estimation
 
@@ -29,6 +29,9 @@ log_transform = true
 
 obs_var_type = algoSettings.obs_var_type
 state_var_type = algoSettings.state_var_type
+
+seasonal_SV = get(modelSettings, :seasonal_SV, false)
+seasonal_sv_post = seasonal_SV ? SAR_res[end] : nothing
 
 scaling = algoSettings.scaling != :none
 normalization = algoSettings.normalization
@@ -151,6 +154,11 @@ if obs_var_type in (:static, :StudentT)
     σₑₜpost = SAR_res[3]
 elseif obs_var_type in (:SV, :SVDSP)
     σₑₜpost = SAR_res[3][end, :]
+    @assert length(σₑₜpost) == nDraws
+    @assert all(isfinite, σₑₜpost)
+    @assert all(>(0.0), σₑₜpost)
+
+    @show quantile(σₑₜpost, [0.025, 0.5, 0.975])
 else
     error("Unknown observation variance specification.")
 end
@@ -165,15 +173,28 @@ end
 ############################################################
 
 σ²ₙpost = nothing
-ϕ̃post = nothing
-μ̃post = nothing
-h̃post = nothing
-σ̄²ₙpost = nothing
+ϕ̃post   = nothing
+μ̃post   = nothing
+h̃post   = nothing
+σ̄²ₙpost  = nothing
 
 if obs_var_type == :SV
     μ̃post = SAR_res[6][1, :]
     ϕ̃post = SAR_res[7][1, :]
     σ̄²ₙpost = SAR_res[9][1, :]
+
+    @assert length(μ̃post) == nDraws
+@assert length(ϕ̃post) == nDraws
+@assert length(σ̄²ₙpost) == nDraws
+
+@assert all(isfinite, μ̃post)
+@assert all(abs.(ϕ̃post) .< 1.0)
+@assert all(isfinite, σ̄²ₙpost)
+@assert all(>(0.0), σ̄²ₙpost)
+
+@show extrema(μ̃post)
+@show extrema(ϕ̃post)
+@show extrema(σ̄²ₙpost)
 elseif obs_var_type == :SVDSP
     μ̃post = SAR_res[6][1, :] .+ log_group_ratio
     h̃post = SAR_res[8][end, :] .+ log_group_ratio
@@ -183,6 +204,17 @@ end
 ############################################################
 # FORECAST SIMULATION
 ############################################################
+
+@show seasonal_SV
+if seasonal_SV
+    sp = seasonal_sv_post
+    @assert sp.T_all == T_all
+    @assert all(isapprox.(σₑₜpost,exp.(sp.h_terminal_post ./ 2)))
+    F_all = TVSAR_FORECAST.build_sv_fourier(T_all + length(y_test),sp.period,sp.K)
+    F_future = F_all[T_all+1:end, :]
+    A_future = exp.((F_future * sp.γ_post) ./ 2)
+    @show extrema(vec(median(A_future; dims=2)))
+end
 
 σₑₜpost_test = fill(median(σₑₜpost),length(σₑₜpost))
 t_st = time()
@@ -210,7 +242,9 @@ yPreds, LPS_est, AE = PredLocalMultiSAR_SV_gr(
 
     scaling=scaling, S_T=S_T,
     δ_state=0.0, δ_sv=0.0,
-    ν_student=ν_student
+    ν_student=ν_student,
+    seasonal_sv_post = seasonal_sv_post
+    #seasonal_sv_post = nothing
 )
 
 elapsed_forecast = (time() - t_st) / 60

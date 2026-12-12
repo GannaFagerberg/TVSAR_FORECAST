@@ -155,7 +155,7 @@ end
 
 t_st = time()
 
-yPreds, LPS_est, AE = PredLocalMultiSAR_SV_gr(
+yPreds, LPS_est, AE = PredLocalMultiSAR_SV_gr_orig(
     nPredPerIter,
     x_test,
     zₜall_orig,

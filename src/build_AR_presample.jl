@@ -263,7 +263,7 @@ function sample_AR_presample_recursive!(
 end
 
 
-function build_AR_init_opt_orig!(
+function build_AR_init_opt_orig_ref!(
     x0_out::AbstractVector,
     int_exp::AbstractVector,
     m0_buf::Vector{Float64},
@@ -346,6 +346,190 @@ function build_AR_init_opt_orig!(
 
     c = @view int_exp[1:p]
 
+    # ============================================================
+    # 2. Innovation variances
+    # ============================================================
+
+    σ2 = σₑ² isa Number ? σₑ² : @view σₑ²[1:p]
+
+    # ============================================================
+    # 3. AR coefficients
+    # ============================================================
+
+    phi_first = @view ϕ_expanded[:,1:p]
+
+    # ============================================================
+    # 4. Construct presample values
+    # ============================================================
+
+    if presample_method === :posterior
+
+        # --------------------------------------------------------
+        # Posterior conditional sampler
+        # --------------------------------------------------------
+
+        u = sample_AR_presample!(
+            ws,
+            @view(Y[1:p]),
+            phi_first,
+            activeLags_ar,
+            c,
+            σ2;
+            m0 = @view(m0_buf[1:p]),
+            P0_diag = σy,
+            rng = rng
+        )
+
+    elseif presample_method === :recursive
+
+        # --------------------------------------------------------
+        # Simple recursive simulation
+        # --------------------------------------------------------
+
+        u = sample_AR_presample_recursive!(
+            ws,
+            @view(Y[1:p]),
+            phi_first,
+            activeLags_ar,
+            c,
+            σ2;
+            rng = rng
+        )
+
+    else
+
+        throw(
+            ArgumentError(
+                "presample_method must be :posterior or :recursive, " *
+                "got $(presample_method)"
+            )
+        )
+    end
+
+    # ============================================================
+    # 5. Copy into output
+    # ============================================================
+
+    @inbounds copyto!(
+        view(x0_out, 1:p),
+        u
+    )
+
+    # SMA contribution
+    if cond_sma !== nothing
+        @inbounds for i in 1:p
+            x0_out[i] += cond_sma[i]
+        end
+    end
+
+    # ============================================================
+    # 6. First AR regression row
+    #
+    # At this point:
+    #
+    # x0_out[1] = most recent presample value
+    # x0_out[2] = second most recent
+    # ...
+    #
+    # Hence activeLags_ar indexes the correct lag.
+    # ============================================================
+
+    @inbounds Z[1,:] .= @view x0_out[activeLags_ar]
+
+    # Return chronological ordering if required by subsequent code
+    return reverse!(view(x0_out,1:p)), Z
+end
+
+
+
+
+function build_AR_init_opt_orig!(
+    x0_out::AbstractVector,
+    int_exp::AbstractVector,
+    m0_buf::Vector{Float64},
+    group_map::AbstractVector{Int},
+    ws::PresampleWorkspace,
+    Y::AbstractVector,
+    state::AbstractMatrix,
+    ϕ_expanded::AbstractMatrix{Float64},
+    activeLags_ar,
+    p1, s1,
+    p_max,
+    σₑ²,
+    σy;
+    INTERCEPT::Bool = true,
+    cond_sma = nothing,
+    Z::AbstractMatrix,
+    l::Int,
+    rng::AbstractRNG = Random.default_rng(),
+    fourier_c = nothing,
+    static_int = nothing,
+    presample_method::Symbol = :posterior,#:recursive
+)
+
+    maxlag = maximum(activeLags_ar)
+    k      = length(activeLags_ar)
+    p      = maxlag
+
+    @assert length(x0_out) >= p
+    @assert length(int_exp) >= p
+    @assert length(m0_buf) >= p
+    @assert length(group_map) >= p
+    @assert size(ϕ_expanded,1) == k
+    @assert size(ϕ_expanded,2) >= p
+    @assert length(Y) >= p
+    @assert size(Z,2) == k
+
+    # ============================================================
+    # 1. Presample intercept and deterministic mean
+    # ============================================================
+
+    if INTERCEPT
+
+        ng = group_map[p]
+
+        int_grouped_all = @view state[2:end, 1]
+
+        @assert length(int_grouped_all) >= ng "Need $ng grouped intercepts"
+
+        int_grouped = @view int_grouped_all[1:ng]
+
+        expand_grouped_intercept!(
+            int_exp,
+            int_grouped,
+            group_map,
+            p
+        )
+
+        # Static intercept contribution
+        if static_int !== nothing
+            @inbounds @simd for t in 1:p
+                int_exp[t] += static_int
+            end
+        end
+
+        fill!(m0_buf, float(Y[1]))
+
+    else
+
+        fill!(int_exp, 0.0)
+        fill!(m0_buf, 0.0)
+
+    end
+
+    # Deterministic Fourier contribution
+    # Independent of the intercept specification
+    if fourier_c !== nothing
+
+        @assert length(fourier_c) >= p
+
+        @inbounds @simd for t in 1:p
+            int_exp[t] += fourier_c[t]
+        end
+
+    end
+
+    c = @view int_exp[1:p]
     # ============================================================
     # 2. Innovation variances
     # ============================================================

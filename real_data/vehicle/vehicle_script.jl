@@ -131,8 +131,6 @@ plot(x)
 # Model Specification
 ############################################################
 
-T = length(x)
-
 #model_type = :SMA
 model_type  = :SAR
 #model_type = :SARMA
@@ -140,41 +138,59 @@ model_type  = :SAR
 SAR_conditional = model_type == :SAR ? false : false
 
 # Variance specification
-obs_var_type   = :SV # :SV, :SVDSP, :static,  :StudentT
-state_var_type = :DSP  # :DSP, :static
+obs_var_type   = :SV  # :SV, :SVDSP, :static, :StudentT
+state_var_type = :DSP
 
-df_student = 1.0
+# Deterministic mean seasonality
+seasonal_mean   = false
+period_mean     = 12
+K_mean          = 2
+σ₀_mean_fourier = 0.1
 
-INTERCEPT = true
-intercept_dynamics = :rw #:rw, :ll, :static
-
-startcol = INTERCEPT ? (intercept_dynamics == :ll ? 3 : 2) : 1
+# Deterministic measurement volatility seasonality
+seasonal_SV     = false
+period_SV       = 12
+K_SV            = 1
+σ₀_SV_fourier   = 1.0
 
 nPerGroup = 5
 
-use_fourier = false # have nor embedded here yet
-#scaled      = true
+state_var_type = :DSP  # :DSP, :static
 
-fisher_informed_prior_to = false
+INTERCEPT = true
+intercept_dynamics =  :rw #:rw, :ll, :static
+startcol = INTERCEPT ? (intercept_dynamics == :ll ? 3 : 2) : 1
+df_student = 3.0
+
+use_fourier = false # have nor embedded here yet
+scaled      = false
+
+#fisher_informed_prior_to = false
+fisher_informed_prior_to = false # maybe stabler tarjetories
 
 ############################################################
 #  Model specification, etc
 ############################################################
 
 if model_type == :SMA
-    season = s1 = s2 = [1, 12]
-    p      = p1 = p2 = [1, 3]
+
+    season = s1 = s2 = [1, 24, 24*7, 24*364]
+    p      = p1 = p2 = [2, 1, 1, 1]
     pFit   = sum(p2)
+
 elseif model_type == :SARMA
-    s1 = [1, 12]
-    s2 = [1]
-    p1 = [1, 2]
-    p2 = [2]
+
+    s1 = s2 = [1, 24, 24*7]
+    p1 = [2, 1, 1]
+    p2 = [1, 1, 1]
     pFit = sum(p1) + sum(p2)
+
 elseif model_type == :SAR
+
     season = s1 = s2 = [1, 12]
-    p      = p1 = p2 = [1, 3]
+    p      = p1 = p2 = [2, 2]
     pFit   = sum(p1)
+
 else
     error("model_type must be :SAR, :SMA, or :SARMA")
 end
@@ -190,29 +206,15 @@ p_max = [sum(p1 .* s1), sum(p2 .* s2)]
 ############################################################
 
 if model_type in (:SARMA, :SMA)
-
-    fitted_model = Arima(
-        x,
-        order    = [4, 2, 4],
-        seasonal = [4, 1, 4]
-    )
-
+    fitted_model = Arima(x,order    = [5, 2, 5],seasonal = [5, 1, 5])
     residuals      = fitted_model[:residuals]
     resid_variance = fitted_model[:sigma2]
-
-    fitted_model = Arima(
-        x[1:100],
-        order = [2, 2, 5],
-        seasonal = [5, 1, 5],
-        include_mean = false,
-        include_drift = true,
-        include_constant = false
-    )
-
+    fitted_model = Arima(x[1:100],order = [2, 2, 5],seasonal = [5, 1, 5],include_mean = false,include_drift = true,include_constant = false)
     resid_variance = fitted_model[:sigma2]
     σ0 = sqrt(resid_variance)
 
 elseif model_type == :SAR
+
     fitted_model = Arima(
         x[1:200],
         order = [2, 2, 5],
@@ -221,18 +223,19 @@ elseif model_type == :SAR
         include_drift = false,
         include_constant = true
     )
+
     resid_variance = fitted_model[:sigma2]
     σ0 = sqrt(resid_variance)
 else
     error("model_type must be :SAR, :SMA, or :SARMA")
 end
 
+
 # ============================================================
 # Construct regressors by model type
 # ============================================================
 
 if model_type == :SARMA
-
     # MA regressors
     init_errors = vcat(fill(0.0, p_max[2]),residuals)
 
@@ -256,40 +259,76 @@ if model_type == :SARMA
 
 
 elseif model_type == :SMA
+
     Y = x
+
     # Initialize MA errors
     init_errors = vcat(fill(median(Y), p_max[2]),residuals)
+
     # Active MA lags and regressors
     activeLags_ma = FindActiveLagsMultiSAR(p2, s2)
+
     _, Z, T = SetupARReg_active(init_errors[:, 1],activeLags_ma)
+
     activeLags_ar = activeLags_ma
     errors_reg    = init_errors
-elseif model_type == :SAR
 
-    # Initialize observations / presample values
-    if SAR_conditional
-        obs = vcat(x[1:25], x[26:end])
-    else
-        init_y = fill(mean(x[1:50]), p_max[1])
-        obs    = vcat(init_y, x)
-    end
 
-    # Active AR lags
-    activeLags_ar = FindActiveLagsMultiSAR(p1, s1)
-    activeLags_ma = activeLags_ar
+    elseif model_type == :SAR
 
-    # Construct regressors
-    Y, Z, T = SetupARReg_active(obs,activeLags_ar)
+        # Active AR lags
+        activeLags_ar = FindActiveLagsMultiSAR(p1, s1)
+        activeLags_ma = activeLags_ar
 
-    # Optional Fourier-adjusted regressors
-    if use_fourier
-        init_f = fill(mean(x[1:50]) - s_year[1],p_max[1])
-        obs_f = vcat( init_y,x_data - s_year)
-        _, Z, _ = SetupARReg_active(obs_f,activeLags_ar)
-    end
+        maxlag = maximum(activeLags_ar)
+
+        @assert maxlag == p_max[1]
+
+        # --------------------------------------------------------
+        # Initialize observations / presample values
+        # --------------------------------------------------------
+
+        if SAR_conditional
+
+            # Condition on the first maxlag actual observations
+            obs = copy(x)
+
+        else
+
+            # Artificial presample observations
+            init_y = fill(mean(x[1:50]), maxlag)
+
+            obs = vcat(init_y, x)
+
+        end
+
+        # --------------------------------------------------------
+        # Construct regressors
+        # --------------------------------------------------------
+
+        Y, Z, T = SetupARReg_active(obs, activeLags_ar)
+
+        # --------------------------------------------------------
+        # Validate dimensions and alignment
+        # --------------------------------------------------------
+
+        Y_expected = SAR_conditional ? x[maxlag+1:end] : x
+
+        @assert length(Y) == length(Y_expected)
+        @assert Y ≈ Y_expected
+        @assert size(Z, 1) == length(Y)
+        @assert size(Z, 2) == length(activeLags_ar)
+        @assert T == length(Y)
+
+        @show activeLags_ar
+        @show maxlag
+        @show size(Y)
+        @show size(Z)
+        @show T
 else
     error("model_type must be :SAR, :SMA, or :SARMA")
 end
+
 
 # ============================================================
 # Posterior shape parameters
@@ -324,16 +363,16 @@ cache_ar = build_sarma_cache(p1, s1, activeLags_ar)   # single cache
 cache_ma = build_sarma_cache(p2, s2, activeLags_ma)   # single cache (if needed)
       
 relu = true
-if relu
+    if relu == true
     ztrans = "partials"
     clipped_partials = true
-    p_threshold = 0.99
-    TVSAR_FORECAST.ARMA_THRESHOLD[] = p_threshold
-
+    p_threshold      = 0.99 #OBS! 0.99 seems better than 0.9999
 else
-    ztrans = "monahan"
+    ztrans = "monahan" 
     clipped_partials = false
-    p_threshold = 1000.0
+    p_threshold      = 1000.0
+    #ztrans = "linear" 
+    #ztrans  = "sigmoid" 
 end
 
 ### Settings
@@ -354,10 +393,10 @@ filtering_methods = ("iekf", "iekfl", "iukf", "iukfl", "iplf", "diplf")
 kf_method         = filtering_methods[1]
 
 # Variance components
-var_mat = fill(0.3^2, nLags)   # MA coeffs unchanged
+var_mat = fill(0.25^2, nLags)   # MA coeffs unchanged
 
 if INTERCEPT
-    var_mat[1] = 0.3^2     # level c₀ (weak prior)
+    var_mat[1] = 1.0^2     # level c₀ (weak prior)
     #var_mat[1] = 5^2 
     if intercept_dynamics ==:ll
         var_mat[2] = 0.005^2       # slope d₀ (STRONG shrinkage)
@@ -394,6 +433,7 @@ if fisher_informed_prior_to
     @assert isposdef(Σ₀)
     @assert maximum(diag(Σ₀)) <= max_sd^2 + 1e-12
 end
+
 priorSettings = (
     # DSP priors
     ϕ₀ = 0.5, κ₀ = 0.3,
@@ -444,7 +484,13 @@ modelSettings = (
 
     # Intercept and MA presample
     intercept_dynamics = intercept_dynamics,
-    T_use = 2*p_max[2]
+    T_use = 2*p_max[2],
+
+    # Seasonal measurement volatility
+    seasonal_SV = seasonal_SV,
+    period_SV = period_SV,
+    K_SV = K_SV,
+    σ₀_SV_fourier = σ₀_SV_fourier
 )
 
 algoSettings = (
@@ -471,11 +517,15 @@ algoSettings = (
     # Adaptation and thinning
     freeze_iter = 1000, thin_factor = 10
 )
+        
 nCalibScale = 1000
-scaling     = :none
+#scaling      = :none
+
+#scaling   = :none
+scaling   = :none
 #scaling    = :diag
-#scaling    = :fulllocal
-#scaling    = :diaglocal
+#scaling   = :fulllocal
+#scaling   = :diaglocal
 
 FisherInfo = get(
     Dict(
@@ -494,15 +544,89 @@ end
 algoSettings = (;algoSettings...,scaling = scaling,FisherInfo = FisherInfo,nCalibScale=nCalibScale);
 #dataSettings = (y=y, X=X, covSel=covSel, nPerGroup=nPerGroup, p_threshold=p_threshold, nreg=nreg);
 
-### CHANGE THE CODES SO THAT I SWITCH BETWEEN MA AND AR in CACHE
+modelSettings = merge(
+    modelSettings,
+    (
+        seasonal_mean   = seasonal_mean,
+        period_mean     = period_mean,
+        K_mean          = K_mean,
+        σ₀_mean_fourier = σ₀_mean_fourier,
+
+        seasonal_SV     = seasonal_SV,
+        period_SV       = period_SV,
+        K_SV            = K_SV,
+        σ₀_SV_fourier   = σ₀_SV_fourier
+    )
+)
+
 
 t_st = time()
-Random.seed!(111)
+Random.seed!(1)
 elapsed = @elapsed begin
-SAR_res = GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSettings; save_filtering = false,
-        ν_student = df_student)
+SAR_res = GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSettings; 
+                                  save_filtering = false, ν_student = df_student)
 end
 println("Elapsed: ", elapsed / 60, " mins")
 
 
 
+γ_sv_post = SAR_res[end].γ_post
+
+# Seasonal amplitude for each posterior draw
+amplitude_post = sqrt.(vec(sum(abs2, γ_sv_post; dims=1)))
+
+probs = [0.025, 0.5, 0.975]
+
+@show quantile(amplitude_post, probs)
+
+# Seasonal minimum SD multiplier
+@show quantile(exp.(-amplitude_post ./ 2), probs)
+
+# Seasonal maximum SD multiplier
+@show quantile(exp.(amplitude_post ./ 2), probs)
+
+# Peak-to-trough SD ratio
+@show quantile(exp.(amplitude_post), probs)
+
+
+#SAR_res_seasonal_original = deepcopy(SAR_res)
+
+#SAR_res = deepcopy(SAR_res_seasonal_original)
+#SAR_res_SV_original = deepcopy(SAR_res)
+
+#1.77
+
+
+
+seasonal_mean = get(modelSettings, :seasonal_mean, false)
+seasonal_SV   = get(modelSettings, :seasonal_SV, false)
+
+@assert seasonal_mean
+
+seasonal_mean_post = seasonal_SV ?
+    SAR_res[end-1] : SAR_res[end]
+
+α_mean_post = seasonal_mean_post.α_post
+
+@show size(α_mean_post)
+@show extrema(α_mean_post)
+@show α_mean_post[:, 1:5]
+
+@assert all(isfinite, α_mean_post)
+@assert any(x -> !iszero(x), α_mean_post)
+
+
+amplitude1 = sqrt.(
+    α_mean_post[1, :].^2 .+
+    α_mean_post[2, :].^2
+)
+
+amplitude2 = sqrt.(
+    α_mean_post[3, :].^2 .+
+    α_mean_post[4, :].^2
+)
+
+@show quantile(amplitude1, [0.025, 0.5, 0.975])
+@show quantile(amplitude2, [0.025, 0.5, 0.975])
+
+@show mean(amplitude2 .> amplitude1)

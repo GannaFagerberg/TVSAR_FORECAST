@@ -62,7 +62,7 @@ function update_sv_seasonality!(gamma::AbstractVector, residuals, h::AbstractVec
     end
     S = UpdateMixAlloc(y,hfull,mixLogχ²₁)
 
-    Q = Matrix{Float64}(I,p,p) ./ prior_sd^2
+    Q = Matrix{Float64}(LinearAlgebra.I,p,p) ./ prior_sd^2
     b = zeros(p)
     for t in 1:N
         w = inv(v[S[t]])

@@ -115,7 +115,8 @@ plot(
 # ============================================================
 
 log_test = log.(y_test_raw)
-x_test   = log_test .- train_mean
+y_test   = log_test .- train_mean
+y_test_centered=y_test
 
 plot(y_test_raw)
-plot(x_test)
+plot(y_test)

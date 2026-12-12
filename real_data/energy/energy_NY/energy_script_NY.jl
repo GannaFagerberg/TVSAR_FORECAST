@@ -30,9 +30,9 @@ using Statistics
 # Data
 ############################################################
 
-x = x_data[end-2339:end]
+x = x_data[end-1679:end]
 T = length(x)
-# T /90
+# T /60
 
 ############################################################
 # Model Specification
@@ -45,13 +45,21 @@ model_type  = :SAR
 SAR_conditional = model_type == :SAR ? false : false
 
 # Variance specification
-obs_var_type   = :SV   # :SV, :SVDSP, :static, :StudentT
+obs_var_type   = :SVDSP   # :SV, :SVDSP, :static, :StudentT
+state_var_type = :DSP
 
-### If seas noise
-seasonal_SV = true
-period_SV   = 364
-K_SV        = seasonal_SV ? 1 : 0
-σ₀_SV_fourier = 1.0
+
+seasonal_mean   = true
+period_mean     = 364
+K_mean          = 2
+σ₀_mean_fourier = 0.1
+
+seasonal_SV     = true
+period_SV       = 364
+K_SV            = 1
+σ₀_SV_fourier   = 1.0
+
+nPerGroup = 60
 
 state_var_type = :DSP  # :DSP, :static
 
@@ -59,9 +67,6 @@ INTERCEPT = true
 intercept_dynamics =  :rw #:rw, :ll, :static
 startcol = INTERCEPT ? (intercept_dynamics == :ll ? 3 : 2) : 1
 df_student = 3.0
-
-nPerGroup  = 60
-#T/90
 
 use_fourier = false # have nor embedded here yet
 scaled      = false
@@ -277,8 +282,8 @@ else
 end
 
 ### Settings
-nBurn = 3000
 nIter = 10000
+nBurn = 3000
 
 ###############
 # FILTER TYPE
@@ -445,14 +450,89 @@ end
 algoSettings = (;algoSettings...,scaling = scaling,FisherInfo = FisherInfo,nCalibScale=nCalibScale);
 #dataSettings = (y=y, X=X, covSel=covSel, nPerGroup=nPerGroup, p_threshold=p_threshold, nreg=nreg);
 
-### CHANGE THE CODES SO THAT I SWITCH BETWEEN MA AND AR in CACHE
+modelSettings = merge(
+    modelSettings,
+    (
+        seasonal_mean   = seasonal_mean,
+        period_mean     = period_mean,
+        K_mean          = K_mean,
+        σ₀_mean_fourier = σ₀_mean_fourier,
+
+        seasonal_SV     = seasonal_SV,
+        period_SV       = period_SV,
+        K_SV            = K_SV,
+        σ₀_SV_fourier   = σ₀_SV_fourier
+    )
+)
+
 
 t_st = time()
 Random.seed!(1)
 elapsed = @elapsed begin
 SAR_res = GibbsSamplerTVSARMA_full(y_g, Y, priorSettings, modelSettings, algoSettings; 
                                   save_filtering = false, ν_student = df_student)
-#SAR44_res = GibbsSamplerTVSARMA_full_fourier(y_g, Y, priorSettings, modelSettings, algoSettings)
-#SAR44_res = GibbsSamplerTVSARMA_block(y_g, Y, priorSettings, modelSettings, algoSettings)
 end
 println("Elapsed: ", elapsed / 60, " mins")
+
+
+
+γ_sv_post = SAR_res[end].γ_post
+
+# Seasonal amplitude for each posterior draw
+amplitude_post = sqrt.(vec(sum(abs2, γ_sv_post; dims=1)))
+
+probs = [0.025, 0.5, 0.975]
+
+@show quantile(amplitude_post, probs)
+
+# Seasonal minimum SD multiplier
+@show quantile(exp.(-amplitude_post ./ 2), probs)
+
+# Seasonal maximum SD multiplier
+@show quantile(exp.(amplitude_post ./ 2), probs)
+
+# Peak-to-trough SD ratio
+@show quantile(exp.(amplitude_post), probs)
+
+
+#SAR_res_seasonal_original = deepcopy(SAR_res)
+
+#SAR_res = deepcopy(SAR_res_seasonal_original)
+#SAR_res_SV_original = deepcopy(SAR_res)
+
+#1.77
+
+
+
+seasonal_mean = get(modelSettings, :seasonal_mean, false)
+seasonal_SV   = get(modelSettings, :seasonal_SV, false)
+
+@assert seasonal_mean
+
+seasonal_mean_post = seasonal_SV ?
+    SAR_res[end-1] : SAR_res[end]
+
+α_mean_post = seasonal_mean_post.α_post
+
+@show size(α_mean_post)
+@show extrema(α_mean_post)
+@show α_mean_post[:, 1:5]
+
+@assert all(isfinite, α_mean_post)
+@assert any(x -> !iszero(x), α_mean_post)
+
+
+amplitude1 = sqrt.(
+    α_mean_post[1, :].^2 .+
+    α_mean_post[2, :].^2
+)
+
+amplitude2 = sqrt.(
+    α_mean_post[3, :].^2 .+
+    α_mean_post[4, :].^2
+)
+
+@show quantile(amplitude1, [0.025, 0.5, 0.975])
+@show quantile(amplitude2, [0.025, 0.5, 0.975])
+
+@show mean(amplitude2 .> amplitude1)

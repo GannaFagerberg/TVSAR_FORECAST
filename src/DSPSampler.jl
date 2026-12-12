@@ -79,28 +79,42 @@ end
     zcurr::Vector{Float64},
     phi::Float64,
     g::Int,
-    sigma2::Float64
+    sigma2::Float64,
+    zinit::Float64
 )
+
     if abs(phi) >= 1.0
         return -Inf
     end
+
     # Effective grouped persistence
     phig = phi^g
+
     # Independent fine-scale shocks
     scale_g = grouped_Z_scale(phi, g)
-    # Effective grouped innovation variance parameter
+
+    # Effective grouped innovation variance
     sigma2g = sigma2 * scale_g^2
+
     if !(sigma2g > 0.0) || !isfinite(sigma2g)
         return -Inf
     end
+
     invσ2 = 1.0 / sigma2g
     cst   = -0.5 * log(2π * sigma2g)
-    ll = 0.0
+
+    # INITIAL STATE — NEW CONTRIBUTION
+    ll = cst - 0.5 * zinit^2 * invσ2
+
+    # Transition likelihood
     @inbounds @simd for i in eachindex(zcurr)
+
         r = zcurr[i] - phig * zprev[i]
 
         ll += cst - 0.5 * r*r * invσ2
+
     end
+
     return ll
 end
 
@@ -287,11 +301,8 @@ function update_dsp_grouped!(
         phi_eff = phi_k^g
 
         # Independent fine-scale Z shocks:
-        #
         # A_g(phi) = sum_{j=0}^{g-1} phi^(2j)
-        #
         # sigma²_eff = sigma² * A_g(phi)
-        #
         scale_g     = grouped_Z_scale(phi_k, g)
         scale2_g    = scale_g^2
         sigma2_eff  = float(σ²ₙ[k]) * scale2_g
@@ -346,8 +357,8 @@ function update_dsp_grouped!(
                 g
             ),
             phi_k;
-            lower = -0.999,
-            upper = 0.999
+            lower = -1.0,
+            upper = 1.0
         )
 
         # ==================================================
@@ -356,7 +367,6 @@ function update_dsp_grouped!(
         # ==================================================
         phi_k    = float(ϕ[k])
         phi_eff  = phi_k^g
-
         scale_g  = grouped_Z_scale(phi_k, g)
         scale2_g = scale_g^2
 
@@ -364,9 +374,7 @@ function update_dsp_grouped!(
         # Optional ORIGINAL-scale sigma² update
         # --------------------------------------------------
         if updateσₙ
-
             if g == 1
-
                 σ²ₙ[k] = Updateσ²ₙ(
                     H[:, k],
                     ξ[:, k],

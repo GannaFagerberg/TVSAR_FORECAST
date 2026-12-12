@@ -373,7 +373,8 @@ function UpdateErrorVolatility_DSP_grouped(
     ws::GroupedSVDSPWorkspace;
     g::Int,
     σ̄²ₙ = 1.0,
-    offsetSV = eps()
+    offsetSV = eps(),
+    f_sv = nothing
 )
 
     ########################################################
@@ -430,6 +431,12 @@ function UpdateErrorVolatility_DSP_grouped(
         g;
         offsetSV = offsetSV
     )
+
+    # Remove deterministic seasonal log-variance
+    if !isnothing(f_sv)
+        @assert length(f_sv) == T_all
+        ystar .-= f_sv
+    end
 
 
     ########################################################

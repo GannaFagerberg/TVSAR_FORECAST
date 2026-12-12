@@ -540,7 +540,7 @@ if obs_var_type in (:SV, :SVDSP)
 
     summarize_and_plot_t(
         state_plot;
-        ylim = (0, 7.0),
+        ylim = (0,0.01),
         prefix = L"\sigma_{e,t}",
         xindex = time_plot,
         xticks = xticks_custom
